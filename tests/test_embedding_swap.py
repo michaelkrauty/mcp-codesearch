@@ -227,29 +227,32 @@ async def test_retire_removes_only_that_generation(retired, cache_dir, monkeypat
     assert active._journal.generation() == 0
 
 
-async def test_retire_skips_locked_collection_then_finishes(retired):
+async def test_retire_leaves_generation_unchanged_when_locked_then_finishes(retired):
     old, active, names = retired
     fingerprint = old._storage.identity.fingerprint
     async with async_file_lock(names[0], shared=True):
         result = await active.retire_embedding_generation(fingerprint, dry_run=False)
     assert result["skipped_collections"] == [names[0]]
-    assert result["deleted_collections"] == [names[1]]
+    assert result["deleted_collections"] == []
     assert not result["complete"]
-    assert await old._storage.list_collections() == [names[0]]
+    assert sorted(await old._storage.list_collections()) == names
     assert old._global_vocab.db_path.exists()
     assert len(old._journal.list()) == 1
     result = await active.retire_embedding_generation(fingerprint, dry_run=False)
     assert result["complete"]
+    assert result["deleted_collections"] == names
     assert await old._storage.list_collections() == []
 
 
 async def test_retire_keeps_vocabulary_while_generation_is_busy(retired):
-    old, active, _names = retired
+    old, active, names = retired
     async with old._consistency_lock(shared=True):
         result = await active.retire_embedding_generation(
             old._storage.identity.fingerprint, dry_run=False
         )
     assert not result["complete"]
+    assert result["deleted_collections"] == []
+    assert sorted(await old._storage.list_collections()) == names
     assert old._global_vocab.db_path.exists()
 
 

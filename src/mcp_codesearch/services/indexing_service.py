@@ -916,8 +916,9 @@ class IndexingService:
     ) -> dict[str, Any]:
         """Inventory or remove everything stored for an inactive embedding generation.
 
-        Collections in use are skipped. The vocabulary and journal entries are
-        removed only once none of the generation's collections remain.
+        Acquires the generation's consistency lock and every collection lock
+        before deleting anything. If any lock is busy, the generation is left
+        unchanged so collections and vocabulary stay consistent.
         """
         if not re.fullmatch(r"[0-9a-f]{64}", fingerprint):
             raise ValueError("fingerprint must be 64 lowercase hexadecimal characters")
@@ -948,20 +949,10 @@ class IndexingService:
         if dry_run:
             return result
 
-        # Keep every lock until the end so no process can rebuild a collection
-        # while its vocabulary is being removed.
+        # Acquire the consistency lock and every collection lock before deleting
+        # anything so a busy collection cannot leave deleted collections'
+        # document frequencies behind in the retained vocabulary.
         async with AsyncExitStack() as held:
-            for name in collections:
-                try:
-                    await held.enter_async_context(
-                        self._admitted_lock(name, shared=False, timeout=0)
-                    )
-                except TimeoutError:
-                    skipped.append(name)
-                    continue
-                await self._storage.delete_collection(name)
-                deleted.append(name)
-
             try:
                 await held.enter_async_context(
                     self._admitted_lock(
@@ -970,11 +961,27 @@ class IndexingService:
                 )
             except TimeoutError:
                 return result
-            if not await remaining():
-                for path in vocab_files:
-                    path.unlink(missing_ok=True)
-                await _run_sync(self._journal.delete_namespace, scope)
-                result["complete"] = True
+
+            collections = await remaining()
+            result["collections"] = collections
+            for name in collections:
+                try:
+                    await held.enter_async_context(
+                        self._admitted_lock(name, shared=False, timeout=0)
+                    )
+                except TimeoutError:
+                    skipped.append(name)
+            if skipped:
+                return result
+
+            for name in collections:
+                await self._storage.delete_collection(name)
+                deleted.append(name)
+
+            for path in vocab_files:
+                path.unlink(missing_ok=True)
+            await _run_sync(self._journal.delete_namespace, scope)
+            result["complete"] = True
         return result
 
     # ============= Private Implementation =============

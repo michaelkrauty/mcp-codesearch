@@ -263,8 +263,9 @@ async def retire_embedding_generation(fingerprint: str, dry_run: bool = True) ->
     Remove all data of an embedding generation that is no longer used.
 
     Deletes its collections, sparse vocabulary, and journal entries. The active
-    generation is refused and collections in use are skipped. Stop servers still
-    configured for the generation first.
+    generation is refused, and if any collection or lock in the generation is
+    in use, nothing is deleted so collections and vocabulary stay consistent.
+    Stop servers still configured for the generation first.
 
     Args:
         fingerprint: 64-character identity from a "csg_<fingerprint>_<hash>" collection name
@@ -300,17 +301,17 @@ async def retire_embedding_generation(fingerprint: str, dry_run: bool = True) ->
     lines = [
         f"Retired embedding generation {fingerprint}"
         if result["complete"]
-        else f"Partially retired embedding generation {fingerprint}",
+        else f"Generation {fingerprint} is in use; nothing deleted",
         "Deleted collections:",
         *(f"  {name}" for name in result["deleted_collections"] or ["none"]),
     ]
     if result["skipped_collections"]:
-        lines.append("Skipped collections (in use):")
+        lines.append("Busy collections (in use):")
         lines.extend(f"  {name}" for name in result["skipped_collections"])
     if result["complete"]:
         lines.extend(["Also removed:", *details])
     else:
         lines.append(
-            "Vocabulary and journal kept: the generation is still in use. Run again later."
+            "Collections, vocabulary, and journal were left unchanged. Run again later."
         )
     return "\n".join(lines)

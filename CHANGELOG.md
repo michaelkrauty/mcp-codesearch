@@ -5,7 +5,7 @@
 ### Added
 
 - Embedding profiles: the `mcp-codesearch` entry under `[servers]` in vector-core's `embedding.toml` selects this server's profile.
-- `retire_embedding_generation` removes the collections, sparse vocabulary, and journal entries of an embedding generation that is no longer used. It is a dry run by default, refuses the active generation, and skips collections in use.
+- `retire_embedding_generation` removes the collections, sparse vocabulary, and journal entries of an embedding generation that is no longer used. It is a dry run by default, refuses the active generation, and leaves the generation unchanged if any collection or lock is still in use.
 - `index_status` shows the embedding model, dimension, namespace, profile, and fingerprints.
 
 ### Changed

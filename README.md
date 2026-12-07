@@ -246,7 +246,7 @@ cache_namespace = "code-v1"
 
 ### Retiring a generation
 
-`retire_embedding_generation(fingerprint)` lists the collections, vocabulary, and journal entries of a generation you no longer need; pass `dry_run=False` to delete them. The fingerprint is the 64-character part of the collection name in `list_collections`. The active generation is refused and collections in use are skipped. Stop servers still configured for the old generation first.
+`retire_embedding_generation(fingerprint)` lists the collections, vocabulary, and journal entries of a generation you no longer need; pass `dry_run=False` to delete them. The fingerprint is the 64-character part of the collection name in `list_collections`. The active generation is refused, and if any collection or lock in the generation is still in use, nothing is deleted. Stop servers still configured for the old generation first.
 
 Codesearch-specific settings (configured via environment variables with the `CODESEARCH_` prefix):
 
