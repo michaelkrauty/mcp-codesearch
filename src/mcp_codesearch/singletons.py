@@ -47,7 +47,7 @@ async def get_storage() -> QdrantStorage:
 
 async def get_embedder() -> EmbeddingClient:
     """Get or create EmbeddingClient instance (async-safe via AsyncSingleton)."""
-    return await _embedder.get(EmbeddingClient)
+    return await _embedder.get(lambda: EmbeddingClient.from_settings(settings))
 
 
 async def get_global_vocab() -> GlobalVocabulary:

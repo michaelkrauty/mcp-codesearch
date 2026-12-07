@@ -6,7 +6,7 @@ Each module handles a specific category of tools:
 - search.py: Core search operations (code_search, search_multiple, search_changed)
 - similar.py: Similarity and reference search (find_similar, find_references)
 - indexing.py: Index management and vocabulary consistency repair
-- collections.py: Collection management (list_collections, delete_collection, cleanup_orphans)
+- collections.py: Collection management and embedding generation retirement
 
 Tools are registered via @mcp.tool() decorator when modules are imported.
 Import all modules in server.py to register all tools.

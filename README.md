@@ -16,7 +16,7 @@ Supports stateless MCP `2026-07-28` requests and legacy MCP clients from the sam
 Requires [vector-core](https://github.com/michaelkrauty/vector-core).
 
 ```bash
-pip install git+https://github.com/michaelkrauty/vector-core.git@v1.12.1
+pip install git+https://github.com/michaelkrauty/vector-core.git@v1.13.0
 pip install git+https://github.com/michaelkrauty/mcp-codesearch.git
 ```
 
@@ -29,7 +29,7 @@ pip install -e vector-core/
 pip install -e mcp-codesearch/
 ```
 
-The opt-in `VECTOR_EMBEDDING_INPUT_ENCODING=token_ids` mode requires the `tokenizer` extra: install it with `pip install 'vector-core[tokenizer] @ git+https://github.com/michaelkrauty/vector-core.git@v1.12.1'` or `uv sync --extra tokenizer` in a checkout, and configure the matching local tokenizer. Text remains the default input encoding.
+The opt-in `VECTOR_EMBEDDING_INPUT_ENCODING=token_ids` mode requires the `tokenizer` extra: install it with `pip install 'vector-core[tokenizer] @ git+https://github.com/michaelkrauty/vector-core.git@v1.13.0'` or `uv sync --extra tokenizer` in a checkout, and configure the matching local tokenizer. Text remains the default input encoding.
 
 ## Quick Start
 
@@ -68,7 +68,7 @@ claude mcp add codesearch -- mcp-codesearch
 - **Query Preprocessing**: Synonym expansion (`fn` → `function`, `db` → `database`)
 - **Flexible Ignores**: Nested `.gitignore`, `.git/info/exclude`, and `.codesearchignore` (gitignore syntax) honored at every directory level
 
-## Tools (12 total)
+## Tools (13 total)
 
 ### Search (5)
 | Tool | Description |
@@ -82,17 +82,18 @@ claude mcp add codesearch -- mcp-codesearch
 ### Index Management (4)
 | Tool | Description |
 |------|-------------|
-| `index_status` | Check indexing status, file count, pending changes |
+| `index_status` | Check indexing status, file count, pending changes, embedding identity |
 | `force_reindex` | Force complete re-indexing |
 | `repair_vocabulary` | Audit or repair sparse-vocabulary consistency from Qdrant |
 | `preview_index` | Preview what would be indexed |
 
-### Collection Management (3)
+### Collection Management (4)
 | Tool | Description |
 |------|-------------|
 | `list_collections` | List all indexed codebases |
 | `delete_collection` | Remove index for a codebase |
 | `cleanup_orphans` | Remove orphaned collections |
+| `retire_embedding_generation` | Remove the data of an unused embedding generation (dry run by default) |
 
 ## Query Syntax
 
@@ -218,6 +219,34 @@ search_changed("config", since="3.days.ago")
 > **Changing the embedding model.** Restart the MCP server after changing embedding configuration. The next search builds a separate index from source files, with its own sparse vocabulary; no `force_reindex` is required. The embedding identity includes the model, deployment namespace, endpoint, verified vector dimension, and input preprocessing. Previous collections and vocabulary databases are retained, including legacy indexes whose provenance is unknown. `list_collections` shows retained generations, while status, repair, deletion, and orphan cleanup operate only on the configured identity. Returning to a previous configuration reuses that generation after reconciling source edits and deletions. Change `VECTOR_EMBEDDING_CACHE_NAMESPACE` whenever the same model name serves different weights or behavior.
 
 The storage identity also includes the indexing-representation suffix `:codesearch-source-v1` in its preprocessing field. This suffix is applied once and remains frozen for a storage instance; it does not alter the embedding client's identity or cache keys. Changing the source policy selects a separate collection and vocabulary even when the embedding model and source files are unchanged. Collection metadata records `source_policy_version`. Full-source generations are rebuilt from source files, never from earlier truncated payloads; unavailable source roots and their retained generations remain untouched.
+
+### Embedding profiles
+
+Instead of environment variables, embedding settings can come from a named profile in vector-core's `~/.config/vector-core/embedding.toml`. An `mcp-codesearch` entry under `[servers]` overrides the active profile for this server:
+
+```toml
+active = "small"
+
+[servers]
+mcp-codesearch = "code"
+
+[profiles.small]
+url = "http://localhost:8080"
+model = "small-embedder"
+dim = 768
+
+[profiles.code]
+url = "http://localhost:8080"
+model = "code-embedder"
+dim = 1024
+cache_namespace = "code-v1"
+```
+
+`VECTOR_EMBEDDING_*` variables override profile values. Remove `VECTOR_EMBEDDING_MODEL` when using profiles: if it names a different model, the profile is ignored. `index_status` shows the profile and embedding identity in use.
+
+### Retiring a generation
+
+`retire_embedding_generation(fingerprint)` lists the collections, vocabulary, and journal entries of a generation you no longer need; pass `dry_run=False` to delete them. The fingerprint is the 64-character part of the collection name in `list_collections`. The active generation is refused, and if any collection or lock in the generation is still in use, nothing is deleted. Stop servers still configured for the old generation first.
 
 Codesearch-specific settings (configured via environment variables with the `CODESEARCH_` prefix):
 

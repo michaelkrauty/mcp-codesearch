@@ -160,7 +160,7 @@ def configured_identity() -> EmbeddingIdentity:
     """Describe a resolved configuration; unresolved dimensions must be probed first."""
     if not settings.embedding_dim:
         raise RuntimeError("Resolve the embedding identity before accessing an index")
-    return EmbeddingClient().configured_identity()
+    return EmbeddingClient.from_settings(settings).configured_identity()
 
 
 def collection_name(codebase_path: str, identity: EmbeddingIdentity | None = None) -> str:

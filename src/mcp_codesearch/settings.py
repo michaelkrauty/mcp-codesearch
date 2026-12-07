@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from typing import ClassVar
+
 from pydantic import model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 from vector_core.settings import VectorCoreSettingsMixin
@@ -14,6 +16,9 @@ class CodeSearchSettings(VectorCoreSettingsMixin, BaseSettings):
     """
 
     model_config = SettingsConfigDict(env_prefix="CODESEARCH_")
+
+    # Selects this server's [servers] entry in the shared embedding profile file
+    embedding_service_name: ClassVar[str | None] = "mcp-codesearch"
 
     # Tree-sitter / AST chunking settings
     class_split_threshold: int = 50  # Classes larger than this get overview + methods

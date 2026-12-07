@@ -1,6 +1,7 @@
 """Tests for file discovery in mcp-codesearch."""
 
 import json
+import os
 import sys
 from pathlib import Path
 
@@ -399,15 +400,14 @@ class TestDiscoverFilesEdgeCases:
         (tmp_path / "bad.py").write_text("bad content")
 
         original_stat = Path.stat
-        stat_calls = {}
 
         def mock_stat(self, *args, **kwargs):
-            if self.name == "bad.py":
-                stat_calls[self.name] = stat_calls.get(self.name, 0) + 1
-                # Skip first call (is_symlink check), fail on second
-                if stat_calls[self.name] > 1:
-                    raise OSError("Permission denied")
+            if self.name == "bad.py" and not kwargs:
+                raise OSError("Permission denied")
             return original_stat(self, *args, **kwargs)
+
+        # Whether is_file() goes through Path.stat depends on the Python version.
+        monkeypatch.setattr(Path, "is_file", lambda self: os.path.isfile(self))
 
         monkeypatch.setattr(Path, "stat", mock_stat)
 
@@ -510,15 +510,14 @@ class TestScanFileMetadataEdgeCases:
         (tmp_path / "bad.py").write_text("bad content")
 
         original_stat = Path.stat
-        stat_calls = {}
 
         def mock_stat(self, *args, **kwargs):
-            if self.name == "bad.py":
-                stat_calls[self.name] = stat_calls.get(self.name, 0) + 1
-                # Skip first call (is_symlink check), fail on second
-                if stat_calls[self.name] > 1:
-                    raise OSError("Permission denied")
+            if self.name == "bad.py" and not kwargs:
+                raise OSError("Permission denied")
             return original_stat(self, *args, **kwargs)
+
+        # Whether is_file() goes through Path.stat depends on the Python version.
+        monkeypatch.setattr(Path, "is_file", lambda self: os.path.isfile(self))
 
         monkeypatch.setattr(Path, "stat", mock_stat)
 

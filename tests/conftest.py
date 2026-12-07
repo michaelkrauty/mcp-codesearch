@@ -15,6 +15,7 @@ for variable, directory in (
     ("NOTES_DIR", "notes"),
 ):
     os.environ[variable] = str(TEST_DATA_DIR / directory)
+os.environ["VECTOR_EMBEDDING_CONFIG"] = ""  # Never read the host's embedding.toml
 os.environ.setdefault("VECTOR_EMBEDDING_URL", "http://127.0.0.1:1")
 os.environ.setdefault("VECTOR_QDRANT_URL", "http://127.0.0.1:1")
 
@@ -45,7 +46,7 @@ def _probe_embedding_service() -> int | None:
     url = os.environ.get("VECTOR_EMBEDDING_URL", "http://localhost:8080")
     model = os.environ.get("VECTOR_EMBEDDING_MODEL", "")
     try:
-        import httpx
+        import httpx  # noqa: PLC0415
 
         response = httpx.post(
             f"{url.rstrip('/')}/v1/embeddings",
@@ -73,6 +74,14 @@ os.environ.setdefault(
 )
 
 import pytest  # noqa: E402 - must follow the environment default above
+from vector_core.settings import clear_service_settings_cache  # noqa: E402
+
+
+@pytest.fixture(autouse=True)
+def isolated_embedding_config(monkeypatch):
+    """Ignore the host's embedding.toml and settings cached by earlier tests."""
+    monkeypatch.setenv("VECTOR_EMBEDDING_CONFIG", "")
+    clear_service_settings_cache()
 
 
 @pytest.fixture
@@ -217,17 +226,17 @@ def test_main():
 ''')
 
     # Track collection name for cleanup
-    from mcp_codesearch.storage.qdrant import collection_name
+    from mcp_codesearch.storage.qdrant import collection_name  # noqa: PLC0415
 
     col_name = collection_name(str(tmp_path.resolve()))
 
     yield tmp_path
 
     # Cleanup: Delete Qdrant collection
-    import asyncio
+    import asyncio  # noqa: PLC0415
 
     try:
-        from mcp_codesearch.storage.qdrant import QdrantStorage
+        from mcp_codesearch.storage.qdrant import QdrantStorage  # noqa: PLC0415
 
         storage = QdrantStorage()
 

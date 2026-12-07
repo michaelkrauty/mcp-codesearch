@@ -35,7 +35,7 @@ async def index_status(path: str = ".") -> str:
         path: Root path of codebase
 
     Returns:
-        Status info: file count, last indexed, pending changes
+        Status info: file count, last indexed, pending changes, embedding identity
     """
     result = validate_directory_path(path)
     if isinstance(result, dict):
@@ -44,8 +44,26 @@ async def index_status(path: str = ".") -> str:
     indexing_svc = await get_indexing_service()
     status = await indexing_svc.get_status(str(result))
 
+    identity = status["embedding_identity"]
+    identity_lines = [
+        "",
+        "Embedding identity:",
+        f"  Model: {identity['model']}",
+        f"  Dimension: {identity['dimension']}",
+        f"  Namespace: {identity['namespace'] or 'none'}",
+        f"  Profile: {identity['active_embedding_profile'] or 'none'}",
+        f"  Fingerprint: {identity['fingerprint']}",
+        f"  Document fingerprint: {identity['document_fingerprint']}",
+    ]
+
     if not status.get("indexed"):
-        return f"Not indexed: {status['path']}\nRun code_search to auto-index."
+        return "\n".join(
+            [
+                f"Not indexed: {status['path']}",
+                "Run code_search to auto-index.",
+                *identity_lines,
+            ]
+        )
 
     lines = [
         f"Codebase: {status['path']}",
@@ -62,6 +80,7 @@ async def index_status(path: str = ".") -> str:
         f"  Total tokens: {status['vocabulary']['total_tokens']}",
         f"  Total docs across all codebases: {status['vocabulary']['total_docs']}",
         f"  Docs from this codebase: {status['vocabulary']['codebase_docs']}",
+        *identity_lines,
     ]
 
     return "\n".join(lines)

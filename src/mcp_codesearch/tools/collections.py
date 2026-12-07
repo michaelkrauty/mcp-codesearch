@@ -4,6 +4,7 @@ Tools:
 - list_collections: List all indexed codebases
 - delete_collection: Delete index for a codebase
 - cleanup_orphans: Find and delete orphaned collections
+- retire_embedding_generation: Remove a retained embedding generation
 """
 
 from __future__ import annotations
@@ -89,13 +90,15 @@ async def list_collections() -> str:
 
 @mcp.tool()
 @tool_error_handler
-async def delete_collection(path: str = "", collection_id: str = "") -> str:
+async def delete_collection(  # noqa: PLR0911
+    path: str = "", collection_id: str = ""
+) -> str:
     """
     Delete index for a codebase.
 
     Args:
         path: Root path of codebase to remove from index
-        collection_id: Direct collection ID (e.g., "codesearch_abc123") for orphan cleanup
+        collection_id: Direct collection ID ("csg_<fingerprint>_<hash>") for orphan cleanup
 
     Returns:
         Confirmation message
@@ -178,7 +181,7 @@ async def _classify_for_cleanup(storage: QdrantStorage, col_name: str) -> str:
 
 @mcp.tool()
 @tool_error_handler
-async def cleanup_orphans() -> str:
+async def cleanup_orphans() -> str:  # noqa: PLR0912
     """
     Find and delete orphaned collections whose codebase directory is gone.
 
@@ -250,4 +253,65 @@ async def cleanup_orphans() -> str:
             "(path undeterminable or inaccessible; not deleted)."
         )
 
+    return "\n".join(lines)
+
+
+@mcp.tool()
+@tool_error_handler
+async def retire_embedding_generation(fingerprint: str, dry_run: bool = True) -> str:
+    """
+    Remove all data of an embedding generation that is no longer used.
+
+    Deletes its collections, sparse vocabulary, and journal entries. The active
+    generation is refused, and if any collection or lock in the generation is
+    in use, nothing is deleted so collections and vocabulary stay consistent.
+    Stop servers still configured for the generation first.
+
+    Args:
+        fingerprint: 64-character identity from a "csg_<fingerprint>_<hash>" collection name
+        dry_run: Only report what would be removed (default)
+
+    Returns:
+        Summary of what was, or would be, removed
+    """
+    indexing_svc = await get_indexing_service()
+    try:
+        result = await indexing_svc.retire_embedding_generation(fingerprint, dry_run=dry_run)
+    except ValueError as e:
+        return f"Error: {e}"
+
+    journal = result["journal"]
+    details = [
+        "Vocabulary files:",
+        *(f"  {path}" for path in result["vocabulary_files"] or ["none"]),
+        f"Journal entries: {journal['index_intents']} pending intents, "
+        f"{journal['journal_metadata']} metadata",
+    ]
+    if dry_run:
+        return "\n".join(
+            [
+                f"Dry run: would retire embedding generation {fingerprint}",
+                "Collections:",
+                *(f"  {name}" for name in result["collections"] or ["none"]),
+                *details,
+                "Run again with dry_run=False to delete.",
+            ]
+        )
+
+    lines = [
+        f"Retired embedding generation {fingerprint}"
+        if result["complete"]
+        else f"Generation {fingerprint} is in use; nothing deleted",
+        "Deleted collections:",
+        *(f"  {name}" for name in result["deleted_collections"] or ["none"]),
+    ]
+    if result["skipped_collections"]:
+        lines.append("Busy collections (in use):")
+        lines.extend(f"  {name}" for name in result["skipped_collections"])
+    if result["complete"]:
+        lines.extend(["Also removed:", *details])
+    else:
+        lines.append(
+            "Collections, vocabulary, and journal were left unchanged. Run again later."
+        )
     return "\n".join(lines)

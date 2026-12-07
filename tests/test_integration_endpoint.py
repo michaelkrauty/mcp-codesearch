@@ -6,12 +6,13 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
 
 import httpx
-from vector_core.settings import settings
+from vector_core.settings import clear_service_settings_cache
 
 
 async def test_fixture_probes_and_client_use_configured_endpoint(monkeypatch):
     endpoint = "http://isolated-test.invalid:6333"
-    monkeypatch.setattr(settings, "qdrant_url", endpoint)
+    monkeypatch.setenv("VECTOR_QDRANT_URL", endpoint)
+    clear_service_settings_cache()
     get = Mock(return_value=SimpleNamespace(status_code=503))
     monkeypatch.setattr(httpx, "get", get)
     namespace = runpy.run_path(str(Path(__file__).parent / "integration" / "conftest.py"))
