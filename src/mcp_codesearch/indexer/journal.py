@@ -197,6 +197,26 @@ class IndexIntentStore:
             conn.commit()
         return value
 
+    def count_namespace(self, namespace: str) -> dict[str, int]:
+        """Count another generation's pending intents and metadata rows."""
+        with closing(self._connect()) as conn:
+            return {
+                table: conn.execute(
+                    f"SELECT COUNT(*) FROM {table} WHERE namespace = ?", (namespace,)
+                ).fetchone()[0]
+                for table in ("index_intents", "journal_metadata")
+            }
+
+    def delete_namespace(self, namespace: str) -> None:
+        """Forget another generation's intents and metadata."""
+        if namespace == self.namespace:
+            raise ValueError("Cannot delete the active journal namespace")
+        with closing(self._connect()) as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            for table in ("index_intents", "journal_metadata"):
+                conn.execute(f"DELETE FROM {table} WHERE namespace = ?", (namespace,))
+            conn.commit()
+
     @staticmethod
     def _bump_generation(conn: sqlite3.Connection, namespace: str) -> int:
         conn.execute(

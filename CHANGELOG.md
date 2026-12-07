@@ -1,5 +1,21 @@
 # Changelog
 
+## [1.11.0] - 2026-12-07
+
+### Added
+
+- Embedding profiles: the `mcp-codesearch` entry under `[servers]` in vector-core's `embedding.toml` selects this server's profile.
+- `retire_embedding_generation` removes the collections, sparse vocabulary, and journal entries of an embedding generation that is no longer used. It is a dry run by default, refuses the active generation, and skips collections in use.
+- `index_status` shows the embedding model, dimension, namespace, profile, and fingerprints.
+
+### Changed
+
+- Pin vector-core to v1.13.0.
+
+### Fixed
+
+- Creating or force-rebuilding an index checks the embedding backend first. A misconfigured model or dimension no longer leaves an empty collection behind or deletes an existing index.
+
 ## [1.10.9] - 2026-11-02
 
 ### Changed

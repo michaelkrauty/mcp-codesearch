@@ -8,7 +8,9 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import inspect
 import logging
+import re
 import time
 from collections import Counter
 from collections.abc import AsyncIterator, Callable
@@ -196,14 +198,9 @@ class IndexingService:
         self._storage = storage
         self._embedder = embedder
         self._global_vocab = global_vocab
-        storage_identity = "\0".join(
-            (
-                settings.consistency_namespace or _canonical_qdrant_identity(str(storage.url)),
-                str(Path(global_vocab.db_path).resolve()),
-                str(storage.identity.fingerprint),
-            )
+        self._consistency_scope = self._scope_for(
+            Path(global_vocab.db_path), storage.identity.fingerprint
         )
-        self._consistency_scope = hashlib.sha256(storage_identity.encode()).hexdigest()[:16]
         self._consistency_lock_name = f"{CONSISTENCY_LOCK_NAME}_{self._consistency_scope}"
         self._admission_lock_name = f"{self._consistency_lock_name}_admission"
         self._consistency_timeout = max(60.0, settings.upsert_batch_timeout + 60.0)
@@ -212,6 +209,18 @@ class IndexingService:
         self._observed_generation: int | None = None
         self._stale_locks_cleaned = False
         self._stale_locks_lock = asyncio.Lock()
+
+    def _scope_for(self, vocab_path: Path, fingerprint: str) -> str:
+        """Identify one generation's cross-process lock and journal namespace."""
+        storage_identity = "\0".join(
+            (
+                settings.consistency_namespace
+                or _canonical_qdrant_identity(str(self._storage.url)),
+                str(vocab_path.resolve()),
+                str(fingerprint),
+            )
+        )
+        return hashlib.sha256(storage_identity.encode()).hexdigest()[:16]
 
     @asynccontextmanager
     async def _admitted_lock(
@@ -322,6 +331,10 @@ class IndexingService:
                     resume_build = False
 
             if not exists or (force and not resume_build):
+                # A misconfigured backend must fail before any store changes.
+                resolve = getattr(self._embedder, "resolve_identity", None)
+                if inspect.iscoroutinefunction(resolve):
+                    await resolve()
                 if exists:
                     async with self._write_intent(
                         col_name,
@@ -465,6 +478,15 @@ class IndexingService:
                 actual=stored.fingerprint if stored else "unknown",
             )
 
+    def _describe_identity(self) -> dict[str, Any]:
+        identity = self._storage.identity
+        return {
+            **identity.to_dict(),
+            "fingerprint": identity.fingerprint,
+            "document_fingerprint": identity.document_fingerprint,
+            "active_embedding_profile": settings.active_embedding_profile,
+        }
+
     async def get_status(self, codebase_path: str) -> dict[str, Any]:
         """
         Get indexing status for a codebase.
@@ -484,7 +506,7 @@ class IndexingService:
                 return {
                     "indexed": False,
                     "path": abs_path,
-                    "embedding_identity": self._storage.identity.to_dict(),
+                    "embedding_identity": self._describe_identity(),
                     "message": (
                         "Not indexed for this embedding identity. Run code_search to auto-index. "
                         "Retained generations are unchanged."
@@ -500,7 +522,7 @@ class IndexingService:
                 "indexed": True,
                 "path": abs_path,
                 "collection": col_name,
-                "embedding_identity": self._storage.identity.to_dict(),
+                "embedding_identity": self._describe_identity(),
                 "files_indexed": len(indexed_metadata),
                 "last_updated": updated,
                 "pending_changes": {
@@ -857,7 +879,7 @@ class IndexingService:
         Delete a collection by its ID (for orphan cleanup).
 
         Args:
-            collection_id: Collection ID (e.g., "codesearch_abc123")
+            collection_id: Collection ID ("csg_<fingerprint>_<hash>")
 
         Returns:
             True if deleted, False if not found
@@ -888,6 +910,72 @@ class IndexingService:
                 if exists:
                     await self._storage.delete_collection(collection_id)
             return True
+
+    async def retire_embedding_generation(
+        self, fingerprint: str, *, dry_run: bool = True
+    ) -> dict[str, Any]:
+        """Inventory or remove everything stored for an inactive embedding generation.
+
+        Collections in use are skipped. The vocabulary and journal entries are
+        removed only once none of the generation's collections remain.
+        """
+        if not re.fullmatch(r"[0-9a-f]{64}", fingerprint):
+            raise ValueError("fingerprint must be 64 lowercase hexadecimal characters")
+        if fingerprint == self._storage.identity.fingerprint:
+            raise ValueError("Cannot retire the active embedding generation")
+
+        async def remaining() -> list[str]:
+            names = await self._storage.list_preserved_collections()
+            return sorted(n for n in names if n.startswith(f"csg_{fingerprint}_"))
+
+        vocab_path = settings.cache_dir / f"codesearch_vocabulary_{fingerprint}.db"
+        # Lock files stay: unlinking one would break mutual exclusion.
+        vocab_files = [Path(f"{vocab_path}{suffix}") for suffix in ("-wal", "-shm", "")]
+        scope = self._scope_for(vocab_path, fingerprint)
+        collections = await remaining()
+        deleted: list[str] = []
+        skipped: list[str] = []
+        result: dict[str, Any] = {
+            "fingerprint": fingerprint,
+            "dry_run": dry_run,
+            "collections": collections,
+            "vocabulary_files": [str(path) for path in vocab_files if path.exists()],
+            "journal": await _run_sync(self._journal.count_namespace, scope),
+            "deleted_collections": deleted,
+            "skipped_collections": skipped,
+            "complete": False,
+        }
+        if dry_run:
+            return result
+
+        # Keep every lock until the end so no process can rebuild a collection
+        # while its vocabulary is being removed.
+        async with AsyncExitStack() as held:
+            for name in collections:
+                try:
+                    await held.enter_async_context(
+                        self._admitted_lock(name, shared=False, timeout=0)
+                    )
+                except TimeoutError:
+                    skipped.append(name)
+                    continue
+                await self._storage.delete_collection(name)
+                deleted.append(name)
+
+            try:
+                await held.enter_async_context(
+                    self._admitted_lock(
+                        f"{CONSISTENCY_LOCK_NAME}_{scope}", shared=False, timeout=0
+                    )
+                )
+            except TimeoutError:
+                return result
+            if not await remaining():
+                for path in vocab_files:
+                    path.unlink(missing_ok=True)
+                await _run_sync(self._journal.delete_namespace, scope)
+                result["complete"] = True
+        return result
 
     # ============= Private Implementation =============
 

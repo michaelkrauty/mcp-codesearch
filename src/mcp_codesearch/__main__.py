@@ -26,6 +26,7 @@ MCP TOOLS PROVIDED:
     preview_index     Preview what would be indexed
     delete_collection Delete an indexed codebase
     cleanup_orphans   Remove orphaned collections
+    retire_embedding_generation  Remove an unused embedding generation
 
 SEARCH SYNTAX:
     function:name    Search for function by name

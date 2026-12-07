@@ -52,6 +52,7 @@ EXPECTED_TOOLS = [
     "list_collections",
     "delete_collection",
     "cleanup_orphans",
+    "retire_embedding_generation",
     "index_status",
     "force_reindex",
     "repair_vocabulary",
@@ -68,6 +69,7 @@ from mcp_codesearch.tools.collections import (  # noqa: E402, F401
     cleanup_orphans,
     delete_collection,
     list_collections,
+    retire_embedding_generation,
 )
 from mcp_codesearch.tools.indexing import (  # noqa: E402, F401
     force_reindex,

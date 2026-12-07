@@ -91,6 +91,7 @@ async def offline_index(tmp_path, monkeypatch):
 
     def make():
         embedder = MarkerEmbedder()
+        embedder.resolve_identity = AsyncMock(return_value=embedder.identity)
         embedders.append(embedder)
         storage = QdrantStorage(url="http://offline.invalid", identity=embedder.identity)
         storage._core._get_client = AsyncMock(return_value=client)

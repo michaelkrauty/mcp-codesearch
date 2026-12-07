@@ -13,7 +13,7 @@ import pytest
 from qdrant_client import AsyncQdrantClient
 from vector_core import AsyncSingleton, EmbeddingClient, EmbeddingServiceError, GlobalVocabulary
 from vector_core.embeddings.identity import EmbeddingIdentity
-from vector_core.settings import settings as core_settings
+from vector_core.settings import clear_service_settings_cache
 
 from mcp_codesearch import singletons
 from mcp_codesearch.indexer.journal import IndexIntentStore
@@ -151,9 +151,11 @@ def test_collection_names_cover_full_identity_and_freeze_configuration(
     assert storage.owns_collection(original)
     assert not other.owns_collection(original)
     assert not storage.owns_collection(f"codesearch_{identity.fingerprint}")
-    monkeypatch.setattr(core_settings, "embedding_model", "mutated-global-model")
-    monkeypatch.setattr(core_settings, "embedding_dim", 32)
-    monkeypatch.setattr(core_settings, "embedding_cache_namespace", "mutated-global-revision")
+    monkeypatch.setenv("VECTOR_EMBEDDING_MODEL", "mutated-global-model")
+    monkeypatch.setenv("VECTOR_EMBEDDING_DIM", "64")
+    monkeypatch.setenv("VECTOR_EMBEDDING_CACHE_NAMESPACE", "mutated-global-revision")
+    clear_service_settings_cache()
+    assert indexing_module.settings.embedding_model == "mutated-global-model"
     assert storage.collection_name("/repo") == original
     assert storage.identity == index_identity(identity)
 
@@ -185,7 +187,9 @@ async def test_same_width_migration_reindexes_without_modifying_old_points(
 
 
 def test_shared_collection_override_cannot_collapse_codesearch_generations(identity, monkeypatch):
-    monkeypatch.setattr(core_settings, "collection_name", "shared-notes-and-docs")
+    monkeypatch.setenv("VECTOR_COLLECTION_NAME", "shared-notes-and-docs")
+    clear_service_settings_cache()
+    assert indexing_module.settings.collection_name == "shared-notes-and-docs"
     a = QdrantStorage(identity=identity)
     b = QdrantStorage(identity=replace(identity, model="model-b"))
     names = {a.collection_name("/repo"), a.collection_name("/other"), b.collection_name("/repo")}
@@ -347,7 +351,8 @@ def test_explicit_consistency_namespace_keeps_generation_journals_separate(
     tmp_path, identity, monkeypatch
 ):
     monkeypatch.setattr(indexing_module.settings, "consistency_namespace", "shared-service")
-    monkeypatch.setattr(core_settings, "cache_dir", tmp_path)
+    monkeypatch.setenv("VECTOR_CACHE_DIR", str(tmp_path))
+    clear_service_settings_cache()
     vocab = GlobalVocabulary(tmp_path / "shared.db")
     try:
         other = replace(identity, model="model-b")
@@ -367,7 +372,8 @@ def test_explicit_consistency_namespace_keeps_generation_journals_separate(
 async def test_singletons_resolve_identity_before_storage_and_isolate_vocabulary(
     tmp_path, identity, monkeypatch
 ):
-    monkeypatch.setattr(core_settings, "cache_dir", tmp_path)
+    monkeypatch.setenv("VECTOR_CACHE_DIR", str(tmp_path))
+    clear_service_settings_cache()
     resolved = []
     vocabularies = []
     try:
