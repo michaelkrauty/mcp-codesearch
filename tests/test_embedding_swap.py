@@ -256,6 +256,48 @@ async def test_retire_keeps_vocabulary_while_generation_is_busy(retired):
     assert old._global_vocab.db_path.exists()
 
 
+async def test_retire_partial_delete_failure_reconciles_vocab_and_records_intent(
+    retired, monkeypatch
+):
+    old, active, names = retired
+    fingerprint = old._storage.identity.fingerprint
+    # Register both collections in the old generation's vocabulary before closing it.
+    old._global_vocab.register_codebase(names[0], [{"alpha", "common"}])
+    old._global_vocab.register_codebase(names[1], [{"beta", "common"}])
+    old._global_vocab.close()
+    gen_before = old._journal.generation()
+
+    real_delete = active._storage.delete_collection
+
+    async def flaky_delete(name: str) -> None:
+        if name == names[1]:
+            raise RuntimeError("qdrant transient error")
+        await real_delete(name)
+
+    monkeypatch.setattr(active._storage, "delete_collection", flaky_delete)
+    with pytest.raises(RuntimeError, match="qdrant transient error"):
+        await active.retire_embedding_generation(fingerprint, dry_run=False)
+
+    # First collection was unregistered and cleared; generation bumped; second has delete intent.
+    assert old._journal.generation() == gen_before + 1
+    intents = {intent.collection: intent for intent in old._journal.list()}
+    assert names[0] not in intents
+    assert names[1] in intents and intents[names[1]].operation == "delete"
+    reopened = GlobalVocabulary(db_path=old._global_vocab.db_path, synchronous="FULL")
+    try:
+        assert names[0] not in reopened.get_codebase_ids()
+        assert names[1] not in reopened.get_codebase_ids()
+    finally:
+        reopened.close()
+
+    # Retrying once Qdrant recovers finishes the retirement cleanly.
+    monkeypatch.setattr(active._storage, "delete_collection", real_delete)
+    result = await active.retire_embedding_generation(fingerprint, dry_run=False)
+    assert result["complete"]
+    assert await old._storage.list_collections() == []
+    assert not old._global_vocab.db_path.exists()
+
+
 def test_journal_refuses_to_delete_own_namespace(make_service):
     journal = make_service()._journal
     with pytest.raises(ValueError, match="active"):

@@ -974,15 +974,45 @@ class IndexingService:
             if skipped:
                 return result
 
-            for name in collections:
-                await self._storage.delete_collection(name)
-                deleted.append(name)
+            if collections:
+                await self._delete_retired_collections(
+                    collections, scope=scope, vocab_path=vocab_path, deleted=deleted
+                )
 
             for path in vocab_files:
                 path.unlink(missing_ok=True)
             await _run_sync(self._journal.delete_namespace, scope)
             result["complete"] = True
         return result
+
+    async def _delete_retired_collections(
+        self,
+        collections: list[str],
+        *,
+        scope: str,
+        vocab_path: Path,
+        deleted: list[str],
+    ) -> None:
+        """Delete retired collections with per-collection journal intents and vocab cleanup."""
+        target_journal = IndexIntentStore(db_path=self._journal.db_path, namespace=scope)
+        target_vocab = (
+            await _run_sync(GlobalVocabulary, vocab_path, synchronous="FULL")
+            if vocab_path.exists()
+            else None
+        )
+        try:
+            for name in collections:
+                metadata = await self._storage.get_metadata(name)
+                path = str(metadata.get("codebase_path", "")) if metadata else ""
+                await _run_sync(target_journal.mark, name, path, "delete")
+                if target_vocab is not None:
+                    await _run_sync(target_vocab.unregister_codebase, name)
+                await self._storage.delete_collection(name)
+                await _run_sync(target_journal.clear, name)
+                deleted.append(name)
+        finally:
+            if target_vocab is not None:
+                await _run_sync(target_vocab.close)
 
     # ============= Private Implementation =============
 
