@@ -27,12 +27,19 @@ COMMANDS = frozenset(
 # otherwise parse as an option (``-path:test`` reads as ``-p ath:test``).
 _QUERY_COMMANDS = frozenset({"search", "changed"})
 _EXCLUDE_TOKEN = "-path:"
+_QUERY_VALUE_OPTIONS: dict[str, frozenset[str]] = {
+    "search": frozenset(
+        "-p --path -m --mode -n --limit -l --lang --language --prefix --exclude -f --format".split()
+    ),
+    "changed": frozenset("-p --path --since -n --limit -f --format".split()),
+}
 
 # Options that consume the next argument, so implicit-search routing can skip
 # their values when looking for the first positional.
-_VALUE_OPTIONS = frozenset(
-    "-p --path -m --mode -n --limit -l --lang --language --prefix --exclude "
-    "-f --format --since -F --file".split()
+_VALUE_OPTIONS = (
+    _QUERY_VALUE_OPTIONS["search"]
+    | _QUERY_VALUE_OPTIONS["changed"]
+    | frozenset("-F --file".split())
 )
 
 _SHORT_USAGE = """\
@@ -92,41 +99,70 @@ def _is_query_token(arg: str) -> bool:
     return arg.startswith(_EXCLUDE_TOKEN) and len(arg) > len(_EXCLUDE_TOKEN)
 
 
+def _partition_query_args(
+    rest: Sequence[str], value_opts: frozenset[str]
+) -> tuple[list[str], list[str]]:
+    """Split query command args into options and positionals, preserving order."""
+    options: list[str] = []
+    positionals: list[str] = []
+    i = 0
+    while i < len(rest):
+        arg = rest[i]
+        if arg == "--":
+            positionals.extend(rest[i + 1 :])
+            break
+        if arg.startswith("-") and arg != "-" and not _is_query_token(arg):
+            options.append(arg)
+            if arg in value_opts and i + 1 < len(rest) and rest[i + 1] != "--":
+                options.append(rest[i + 1])
+                i += 2
+                continue
+        else:
+            positionals.append(arg)
+        i += 1
+    return options, positionals
+
+
 def route_argv(argv: Sequence[str]) -> list[str]:
     """Prepare argv for the parser.
 
     Inserts ``search`` when the first positional is not a command name, and for
-    query commands shields ``-path:PATTERN`` query tokens (before any ``--``) from
-    option parsing with a leading space, which the handlers strip again.
+    query commands (``search``, ``changed``) gathers intermixed options before
+    ``--`` and query tokens (including ``-path:PATTERN``) after it so options
+    may appear anywhere relative to query terms.
     """
     args = list(argv)
+    pre_cmd: list[str]
+    cmd: str
+    rest: list[str]
     skip = False
-    for arg in args:
+    for idx, arg in enumerate(args):
         if skip:
             skip = False
         elif arg == "--":
-            args = ["search", *args]
+            pre_cmd, cmd, rest = [], "search", args
             break
         elif arg.startswith("-") and arg != "-" and not _is_query_token(arg):
             skip = arg in _VALUE_OPTIONS
         elif arg in COMMANDS:
             if arg not in _QUERY_COMMANDS:
                 return args
+            pre_cmd, cmd, rest = args[:idx], arg, args[idx + 1 :]
             break
         else:
-            args = ["search", *args]
+            pre_cmd, cmd, rest = [], "search", args
             break
     else:
         return args
-    shielded, in_options = [], True
-    for arg in args:
-        in_options = in_options and arg != "--"
-        shielded.append(f" {arg}" if in_options and _is_query_token(arg) else arg)
-    return shielded
+
+    options, positionals = _partition_query_args(rest, _QUERY_VALUE_OPTIONS[cmd])
+    if positionals:
+        return [*pre_cmd, cmd, *options, "--", *positionals]
+    return [*pre_cmd, cmd, *options]
 
 
 def _query(args: argparse.Namespace) -> str:
-    return " ".join(token.strip() for token in args.query)
+    return " ".join(args.query)
 
 
 def _positive_int(value: str) -> int:

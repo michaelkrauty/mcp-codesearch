@@ -132,11 +132,11 @@ def test_help_does_not_load_backends():
 @pytest.mark.parametrize(
     ("argv", "expected"),
     [
-        (["auth", "middleware"], ["search", "auth", "middleware"]),
-        (["-l", "python", "auth"], ["search", "-l", "python", "auth"]),
+        (["auth", "middleware"], ["search", "--", "auth", "middleware"]),
+        (["-l", "python", "auth"], ["search", "-l", "python", "--", "auth"]),
         (["--", "status"], ["search", "--", "status"]),
         (["--json", "status"], ["--json", "status"]),
-        (["-p", "status", "query"], ["search", "-p", "status", "query"]),
+        (["-p", "status", "query"], ["search", "-p", "status", "--", "query"]),
         (["refs", "Foo"], ["refs", "Foo"]),
         (["--version"], ["--version"]),
     ],
@@ -192,9 +192,17 @@ def test_option_abbreviations_are_rejected(argv, capsys):
 @pytest.mark.parametrize(
     ("argv", "expected"),
     [
-        (["auth", "-path:test", "-n", "5"], ["search", "auth", " -path:test", "-n", "5"]),
-        (["-path:test", "auth"], ["search", " -path:test", "auth"]),
-        (["changed", "x", "-path:t"], ["changed", "x", " -path:t"]),
+        (["auth", "-path:test", "-n", "5"], ["search", "-n", "5", "--", "auth", "-path:test"]),
+        (["-path:test", "auth"], ["search", "--", "-path:test", "auth"]),
+        (
+            ["auth", "--prefix", "src", "-path:test"],
+            ["search", "--prefix", "src", "--", "auth", "-path:test"],
+        ),
+        (["changed", "x", "-path:t"], ["changed", "--", "x", "-path:t"]),
+        (
+            ["changed", "x", "--since", "main", "-path:t"],
+            ["changed", "--since", "main", "--", "x", "-path:t"],
+        ),
         (["search", "--", "-path:t"], ["search", "--", "-path:t"]),
         (["refs", "-path:t"], ["refs", "-path:t"]),
     ],
@@ -209,6 +217,32 @@ def test_exclude_query_token_reaches_search(monkeypatch, capsys, tmp_path):
     assert code == 0
     assert run.await_args.args[0] == "auth -path:test"
     assert run.await_args.kwargs["limit"] == 5
+
+
+def test_intermixed_options_and_query_tokens_in_search(monkeypatch, capsys, tmp_path):
+    run = _fake(monkeypatch, "mcp_codesearch.ops.search.run_code_search", _search_result(tmp_path))
+    code, _out, _err = _run(capsys, "auth", "--prefix", "src", "-path:test", "-n", "5", "-q")
+    assert code == 0
+    assert run.await_args.args[0] == "auth -path:test"
+    assert run.await_args.kwargs["path_prefix"] == "src"
+    assert run.await_args.kwargs["limit"] == 5
+
+
+def test_intermixed_options_and_query_tokens_in_changed(monkeypatch, capsys, tmp_path):
+    run = _fake(
+        monkeypatch,
+        "mcp_codesearch.ops.search.run_search_changed",
+        ChangedSearchOpResult(str(tmp_path), "main", {"a.py"}),
+    )
+    code, _out, _err = _run(capsys, "changed", "auth", "--since", "main", "-path:test", "-q")
+    assert code == 0
+    assert run.await_args.args[0] == "auth -path:test"
+    assert run.await_args.kwargs["since"] == "main"
+
+
+def test_trailing_option_missing_value_does_not_steal_query(capsys):
+    code, out, _err = _run(capsys, "auth", "--prefix")
+    assert (code, out) == (2, "")
 
 
 def test_search_options_and_multi_repo():
