@@ -1,5 +1,18 @@
 # Changelog
 
+## [1.12.0] - 2026-12-22
+
+### Added
+
+- `codesearch` command line tool covering every MCP tool: `search` (the default command, with several `-p` paths for multi-codebase search and `--global` for one fused ranking), `changed`, `similar` (inline, `-F FILE`, or stdin), `refs`, `status`, `index [--force]`, `preview`, `collections list|delete|cleanup|retire` (`cleanup` and `retire` are dry runs unless `--apply` is given), and `vocab`. Text output is terminal-friendly with optional color; `--json` prints one JSON object on stdout with index notes, hints, and warnings on stderr; exit status distinguishes runtime failures (`1`) from invalid usage (`2`). Without `-p`, commands use the enclosing git repository root.
+- `codesearch mcp` runs the MCP server, equivalent to `mcp-codesearch`.
+- An agent skill at `skills/codesearch/SKILL.md`, shipped in the wheel and printed by `codesearch skill`.
+
+### Changed
+
+- The MCP tools are thin wrappers over a new `mcp_codesearch.ops` layer, which returns typed results and does not import the MCP SDK. Tool names, parameters, descriptions, and output text are unchanged.
+- `mcp-codesearch --help` lists `repair_vocabulary` and mentions the command line tool. Both entry points report a missing `mcp` package with a clear message and exit status `2`.
+
 ## [1.11.0] - 2026-12-07
 
 ### Added

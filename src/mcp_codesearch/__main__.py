@@ -1,4 +1,4 @@
-"""Entry point for mcp-codesearch server."""
+"""Entry point for the mcp-codesearch MCP server."""
 
 import sys
 
@@ -8,6 +8,8 @@ mcp-codesearch - Semantic Code Search MCP Server
 USAGE:
     mcp-codesearch          Start the MCP server (stdio transport)
     mcp-codesearch --help   Show this help message
+
+    The same search is available from the command line: run `codesearch --help`.
 
 DESCRIPTION:
     MCP server providing semantic code search using hybrid vectors
@@ -21,6 +23,7 @@ MCP TOOLS PROVIDED:
     find_similar      Find code similar to a snippet
     find_references   Find all usages of a symbol
     force_reindex     Re-index a codebase
+    repair_vocabulary Audit or repair the sparse vocabulary
     index_status      Check indexing status
     list_collections  List indexed codebases
     preview_index     Preview what would be indexed
@@ -58,7 +61,17 @@ def main() -> None:
         print(HELP_TEXT)
         sys.exit(0)
 
-    from mcp_codesearch.server import main as server_main  # noqa: PLC0415
+    try:
+        from mcp_codesearch.server import main as server_main  # noqa: PLC0415
+    except ModuleNotFoundError as e:
+        if (e.name or "").split(".")[0] != "mcp":
+            raise
+        print(
+            "mcp-codesearch: the MCP server needs the 'mcp' package; "
+            "install it with: pip install mcp",
+            file=sys.stderr,
+        )
+        sys.exit(2)
     server_main()
 
 
