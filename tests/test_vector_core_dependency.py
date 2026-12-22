@@ -29,13 +29,21 @@ def test_readme_install_example_uses_current_vector_core_pin() -> None:
     assert "mcp-codesearch.git@v1.0.0" not in readme
 
 
-def test_project_version_is_v1_12_0() -> None:
+def test_project_version_is_v1_12_1() -> None:
     pyproject = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))
 
-    assert pyproject["project"]["version"] == "1.12.0"
+    assert pyproject["project"]["version"] == "1.12.1"
 
 
 def test_runtime_version_matches_project_metadata() -> None:
     pyproject = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))
 
     assert mcp_codesearch.__version__ == pyproject["project"]["version"]
+
+
+def test_tree_sitter_language_pack_is_bounded_below_v1() -> None:
+    pyproject = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))
+    dependencies = pyproject["project"]["dependencies"]
+
+    tslp_specs = [dep for dep in dependencies if dep.startswith("tree-sitter-language-pack")]
+    assert tslp_specs == ["tree-sitter-language-pack>=0.13.0,<1"]

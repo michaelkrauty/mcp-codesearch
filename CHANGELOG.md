@@ -1,5 +1,11 @@
 # Changelog
 
+## [1.12.1] - 2026-12-22
+
+### Fixed
+
+- Pin `tree-sitter-language-pack>=0.13.0,<1` so unpinned installs (`uv tool install`, `uvx`, `pip install`) do not pull `1.x`/`2.x`, which removed `get_parser()` and broke indexing.
+
 ## [1.12.0] - 2026-12-22
 
 ### Added
