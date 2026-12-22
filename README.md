@@ -1,8 +1,8 @@
 # mcp-codesearch
 
-MCP server for semantic code search with AST-aware chunking, hybrid vectors, and query syntax.
+Semantic code search with AST-aware chunking, hybrid vectors, and query syntax, available as the `codesearch` command line tool and as an MCP server (`mcp-codesearch`, or `codesearch mcp`). Both share one index.
 
-Supports stateless MCP `2026-07-28` requests and legacy MCP clients from the same stdio server through the official Python SDK v2.
+The MCP server supports stateless MCP `2026-07-28` requests and legacy MCP clients from the same stdio server through the official Python SDK v2.
 
 ## Prerequisites
 
@@ -32,6 +32,28 @@ pip install -e mcp-codesearch/
 The opt-in `VECTOR_EMBEDDING_INPUT_ENCODING=token_ids` mode requires the `tokenizer` extra: install it with `pip install 'vector-core[tokenizer] @ git+https://github.com/michaelkrauty/vector-core.git@v1.13.0'` or `uv sync --extra tokenizer` in a checkout, and configure the matching local tokenizer. Text remains the default input encoding.
 
 ## Quick Start
+
+### Command line
+
+```bash
+codesearch "retry with exponential backoff"      # search the current git repository
+codesearch auth middleware -n 5 -l python         # unquoted words form one query
+codesearch "rate limit" -p repo_a -p repo_b --global
+codesearch changed "error handling" --since main
+codesearch similar -F snippet.py
+codesearch refs UserService
+codesearch status
+codesearch index --force
+codesearch collections cleanup          # dry run; add --apply to delete
+```
+
+A query that is not a command name runs a search (`codesearch -- status` searches for the word "status"). The first search indexes the codebase; later calls update the index incrementally. Without `-p`, commands use the enclosing git repository root, or the current directory outside a repository.
+
+For scripts and agents, `--json` prints one JSON object on stdout, including when nothing matches, while index updates, hints, and warnings go to stderr (`-q` silences them) and also appear as JSON fields. `--files` prints matching file paths only. Global options (`--json`, `-q`, `-v`, `--no-color`) work before or after the command. Exit status is `0` on success (including no results), `1` on a runtime failure, `2` on invalid usage, and `130` when interrupted; on any failure stdout is empty and the details go to stderr. Destructive maintenance (`collections cleanup`, `collections retire`) is a dry run unless `--apply` is given.
+
+`codesearch skill` prints a usage guide for coding agents (the same file as [`skills/codesearch/SKILL.md`](skills/codesearch/SKILL.md)); `codesearch skill --path` prints where it is installed.
+
+### MCP server
 
 ```bash
 # Register with Claude Code:

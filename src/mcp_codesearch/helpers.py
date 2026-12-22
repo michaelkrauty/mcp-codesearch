@@ -18,6 +18,7 @@ from mcp_codesearch.storage.qdrant import (
 )
 
 if TYPE_CHECKING:
+    from mcp_codesearch.ops.models import IndexInfo
     from mcp_codesearch.services.indexing_service import IndexingStats
 
 logger = logging.getLogger(__name__)
@@ -138,6 +139,13 @@ def format_index_message(
         f"[Indexed {files_indexed} files, {chunks_indexed} chunks | "
         f"{lang_summary} | {stats.indexing_time_ms}ms]\n\n"
     )
+
+
+def brief_index_message(index: IndexInfo) -> str:
+    """Short ``[Indexed N files, M chunks]`` prefix used by the narrower search tools."""
+    if index.files_indexed > 0 and index.stats:
+        return f"[Indexed {index.files_indexed} files, {index.chunks_indexed} chunks]\n\n"
+    return ""
 
 
 async def auto_index(path: str) -> tuple[int, int, IndexingStats | None, str]:

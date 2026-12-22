@@ -1,7 +1,7 @@
 [project]
 name = "mcp-codesearch"
-version = "1.11.0"
-description = "Semantic code search MCP server using Qdrant and OpenAI-compatible embeddings"
+version = "1.12.0"
+description = "Semantic code search CLI and MCP server using Qdrant and OpenAI-compatible embeddings"
 readme = "README.md"
 license = "Apache-2.0"
 authors = [
@@ -41,6 +41,7 @@ dev = [
 ]
 
 [project.scripts]
+codesearch = "mcp_codesearch.cli:main"
 mcp-codesearch = "mcp_codesearch.__main__:main"
 
 [build-system]
@@ -52,6 +53,11 @@ allow-direct-references = true
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/mcp_codesearch"]
+
+# The agent skill lives at the repository root; ship a copy inside the package
+# so `codesearch skill` can print it from an installed wheel.
+[tool.hatch.build.targets.wheel.force-include]
+"skills/codesearch/SKILL.md" = "mcp_codesearch/SKILL.md"
 
 [tool.pytest.ini_options]
 asyncio_mode = "auto"

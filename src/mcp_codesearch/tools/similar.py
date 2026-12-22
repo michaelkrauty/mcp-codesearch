@@ -3,6 +3,8 @@
 Tools:
 - find_similar: Find code similar to a provided snippet
 - find_references: Find all usages of a symbol
+
+Thin MCP wrappers over :mod:`mcp_codesearch.ops.similar`; output text is unchanged.
 """
 
 from __future__ import annotations
@@ -10,16 +12,11 @@ from __future__ import annotations
 import logging
 from typing import Literal
 
-from vector_core import (
-    EmbeddingServiceError,
-    validate_directory_path,
-    validate_limit,
-)
-from vector_core.embeddings.client import CircuitBreakerOpenError
-from vector_core.errors import format_error
-
 from mcp_codesearch.app import mcp
-from mcp_codesearch.helpers import auto_index
+from mcp_codesearch.helpers import auto_index, brief_index_message
+from mcp_codesearch.ops import similar as ops
+from mcp_codesearch.ops._common import Deps
+from mcp_codesearch.ops.models import OpError
 from mcp_codesearch.search.query import format_results
 from mcp_codesearch.singletons import (
     get_embedder,
@@ -30,6 +27,17 @@ from mcp_codesearch.singletons import (
 from mcp_codesearch.tools._errors import tool_error_handler
 
 logger = logging.getLogger(__name__)
+
+
+def _deps() -> Deps:
+    """Providers resolved from this module's globals at call time (patchable)."""
+    return Deps(
+        get_storage=get_storage,
+        get_embedder=get_embedder,
+        get_global_vocab=get_global_vocab,
+        get_indexing_service=get_indexing_service,
+        auto_index=auto_index,
+    )
 
 
 @mcp.tool()
@@ -56,80 +64,22 @@ async def find_similar(
     Returns:
         Similar code snippets ranked by similarity score
     """
-    if not code or not code.strip():
-        return "Error: Code snippet cannot be empty."
-
-    limit = validate_limit(limit, default=10)
-
-    result = validate_directory_path(path)
-    if isinstance(result, dict):
-        return format_error(result)
-    abs_path = str(result)
-
-    # Auto-index if needed
-    files_indexed, chunks_indexed, stats, error = await auto_index(abs_path)
-    if error:
-        return error
-
-    index_msg = ""
-    if files_indexed > 0 and stats:
-        index_msg = f"[Indexed {files_indexed} files, {chunks_indexed} chunks]\n\n"
-
-    # Embed the input code snippet
-    storage = await get_storage()
-    col_name = storage.collection_name(abs_path)
-    embedder = await get_embedder()
-    global_vocab = await get_global_vocab()
-
-    fetch_limit = limit + (5 if exclude_self else 0)
-    indexing_svc = await get_indexing_service()
-
-    dense_query: list[float] | None = None
-    embedding_error: EmbeddingServiceError | CircuitBreakerOpenError | None = None
     try:
-        dense_query = await embedder.embed_single_cached(code, role="query")
-    except (EmbeddingServiceError, CircuitBreakerOpenError) as exc:
-        embedding_error = exc
-
-    async with indexing_svc.consistent_read(
-        [col_name],
-        prepare=lambda: global_vocab.vectorize_query(code),
-    ) as snapshot:
-        # Search for similar code with graceful degradation.
-        sparse_query = snapshot.prepared
-        if sparse_query is None:
-            raise RuntimeError("Sparse query preparation returned no vector")
-        if dense_query is not None:
-            results = await storage.hybrid_search(
-                collection=col_name,
-                dense_query=dense_query,
-                sparse_query=sparse_query,
-                mode="chunk",
-                language=language,
-                limit=fetch_limit,
-            )
-        else:
-            logger.warning(
-                "Embedding service unavailable, falling back to sparse-only search: %s",
-                embedding_error,
-            )
-            results = await storage.sparse_only_search(
-                collection=col_name,
-                sparse_query=sparse_query,
-                mode="chunk",
-                language=language,
-                limit=fetch_limit,
-            )
-
-    # Optionally exclude exact matches
-    if exclude_self:
-        code_normalized = code.strip().lower()
-        results = [
-            r for r in results if not r.content or r.content.strip().lower() != code_normalized
-        ][:limit]
-
-    formatted = format_results(results, output_format=output_format)
-    return index_msg + formatted
+        result = await ops.run_find_similar(
+            code,
+            path,
+            limit=limit,
+            language=language,
+            exclude_self=exclude_self,
+            deps=_deps(),
+        )
+    except OpError as e:
+        return e.for_mcp()
+    if result.fallback_warning:
+        logger.warning("find_similar: %s", result.fallback_warning)
+    return brief_index_message(result.index) + format_results(
+        result.results, output_format=output_format
+    )
 
 
 @mcp.tool()
@@ -154,71 +104,18 @@ async def find_references(
     Returns:
         List of code locations where the symbol is referenced
     """
-    if not symbol or not symbol.strip():
-        return "Error: Symbol name cannot be empty."
-
-    symbol = symbol.strip()
-    limit = validate_limit(limit, default=20)
-
-    result = validate_directory_path(path)
-    if isinstance(result, dict):
-        return format_error(result)
-    abs_path = str(result)
-
-    # Auto-index if needed
-    files_indexed, chunks_indexed, stats, error = await auto_index(abs_path)
-    if error:
-        return error
-
-    index_msg = ""
-    if files_indexed > 0 and stats:
-        index_msg = f"[Indexed {files_indexed} files, {chunks_indexed} chunks]\n\n"
-
-    storage = await get_storage()
-    col_name = storage.collection_name(abs_path)
-    indexing_svc = await get_indexing_service()
-
-    # Use exact match search. rank=False keeps matches in scroll order rather
-    # than ranking name matches (the definition, score 3.0) to the front: this
-    # search drops the definition to surface usages, so a ranked pool of
-    # same-named definitions would crowd out the content references it wants.
-    async with indexing_svc.consistent_read([col_name]):
-        results = await storage.exact_match_search(
-            collection=col_name,
-            query=symbol,
-            mode="chunk",
-            limit=limit * 3,
-            rank=False,
+    try:
+        result = await ops.run_find_references(
+            symbol, path, limit=limit, include_definition=include_definition, deps=_deps()
         )
-
-    # Filter results
-    filtered_results = []
-    symbol_lower = symbol.lower()
-
-    for r in results:
-        content_lower = (r.content or "").lower()
-        name_lower = (r.name or "").lower()
-
-        is_definition = name_lower == symbol_lower
-
-        if is_definition and not include_definition:
-            continue
-
-        if symbol_lower in content_lower or symbol_lower in name_lower:
-            if is_definition:
-                r.chunk_type = f"[DEFINITION] {r.chunk_type or 'unknown'}"
-            filtered_results.append(r)
-
-        if len(filtered_results) >= limit:
-            break
-
-    if not filtered_results:
+    except OpError as e:
+        return e.for_mcp()
+    index_msg = brief_index_message(result.index)
+    if not result.results:
         return (
-            index_msg + f"No references found for '{symbol}'.\n\n"
+            index_msg + f"No references found for '{result.symbol}'.\n\n"
             "Tip: Check the symbol name spelling, or try searching with "
             "code_search for semantic matches."
         )
-
-    header = f"Found {len(filtered_results)} reference(s) to '{symbol}':\n\n"
-    formatted = format_results(filtered_results, output_format=output_format)
-    return index_msg + header + formatted
+    header = f"Found {len(result.results)} reference(s) to '{result.symbol}':\n\n"
+    return index_msg + header + format_results(result.results, output_format=output_format)

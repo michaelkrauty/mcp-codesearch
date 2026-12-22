@@ -59,6 +59,7 @@ class SearchResponse:
     was_cached: bool = False
     index_message: str = ""
     language_hint: str = ""
+    inferred_language: str | None = None  # language the query suggests, if unfiltered
     results_count: int = 0
 
     # Raw results (optional, for programmatic access)
@@ -184,10 +185,12 @@ class SearchService:
         cached_result = self._cache.get(self._cache_key(query, abs_path, generation))
         if cached_result is None:
             return None
+        inferred = self._infer_language(query.query, query.language)
         return SearchResponse(
             formatted_output=cached_result,
             was_cached=True,
-            language_hint=self._get_language_hint(query.query, query.language),
+            language_hint=self._language_hint(inferred),
+            inferred_language=inferred,
         )
 
     async def _search_consistent(
@@ -233,13 +236,12 @@ class SearchService:
         # Cache the result
         self._cache.set(cache_key, formatted)
 
-        # Get language hint
-        lang_hint = self._get_language_hint(query.query, query.language)
-
+        inferred = self._infer_language(query.query, query.language)
         return SearchResponse(
             formatted_output=formatted,
             was_cached=False,
-            language_hint=lang_hint,
+            language_hint=self._language_hint(inferred),
+            inferred_language=inferred,
             results_count=len(results),
             raw_results=results,
         )
@@ -288,25 +290,19 @@ class SearchService:
         # Include path prefix for targeted invalidation
         return f"{abs_path}|{key_hash}"
 
-    def _get_language_hint(
-        self,
-        query: str,
-        language: str | None,
-    ) -> str:
-        """Generate language inference hint if applicable.
-
-        Returns a hint message if the query suggests a specific language
-        but no language filter was provided.
-        """
+    @staticmethod
+    def _infer_language(query: str, language: str | None) -> str | None:
+        """Language the query suggests; ``None`` when a filter is already set."""
         if language:
-            # User already specified a language, no hint needed
-            return ""
-
+            return None
         _, parsed = preprocess_query(query, expand=False)
-        if parsed.inferred_language:
-            inf_lang = parsed.inferred_language
-            return (
-                f"[Tip: Query suggests {inf_lang} code. "
-                f"Add language={inf_lang!r} for targeted results.]\n\n"
-            )
-        return ""
+        return parsed.inferred_language
+
+    @staticmethod
+    def _language_hint(inferred: str | None) -> str:
+        if not inferred:
+            return ""
+        return (
+            f"[Tip: Query suggests {inferred} code. "
+            f"Add language={inferred!r} for targeted results.]\n\n"
+        )
