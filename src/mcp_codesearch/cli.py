@@ -19,34 +19,25 @@ if TYPE_CHECKING:
     from mcp_codesearch.cli_format import Printer
     from mcp_codesearch.ops.models import MultiSearchOpResult
 
-COMMANDS = frozenset(
-    "search changed similar refs status index preview collections vocab mcp skill".split()
-)
+COMMANDS = frozenset("search similar refs status index collections mcp skill".split())
 
-# Commands whose positionals form a query, and the query syntax that would
-# otherwise parse as an option (``-path:test`` reads as ``-p ath:test``).
-_QUERY_COMMANDS = frozenset({"search", "changed"})
+# Query syntax that would otherwise parse as an option (``-path:test`` reads as ``-p ath:test``).
 _EXCLUDE_TOKEN = "-path:"
-_QUERY_VALUE_OPTIONS: dict[str, frozenset[str]] = {
-    "search": frozenset(
-        "-p --path -m --mode -n --limit -l --lang --language --prefix --exclude -f --format".split()
-    ),
-    "changed": frozenset("-p --path --since -n --limit -f --format".split()),
-}
+_QUERY_VALUE_OPTIONS = frozenset(
+    (
+        "-p --path -m --mode -n --limit -l --lang --language --prefix --exclude -f --format --since"
+    ).split()
+)
 
 # Options that consume the next argument, so implicit-search routing can skip
 # their values when looking for the first positional.
-_VALUE_OPTIONS = (
-    _QUERY_VALUE_OPTIONS["search"]
-    | _QUERY_VALUE_OPTIONS["changed"]
-    | frozenset("-F --file".split())
-)
+_VALUE_OPTIONS = _QUERY_VALUE_OPTIONS | frozenset({"-F", "--file"})
 
 _SHORT_USAGE = """\
 usage: codesearch [search] QUERY [-p PATH] [-n N] [-l LANG] [--json]
        codesearch COMMAND [options]
 
-commands: search changed similar refs status index preview collections vocab mcp skill
+commands: search similar refs status index collections mcp skill
 Run 'codesearch --help' for details.
 """
 
@@ -126,10 +117,9 @@ def _partition_query_args(
 def route_argv(argv: Sequence[str]) -> list[str]:
     """Prepare argv for the parser.
 
-    Inserts ``search`` when the first positional is not a command name, and for
-    query commands (``search``, ``changed``) gathers intermixed options before
-    ``--`` and query tokens (including ``-path:PATTERN``) after it so options
-    may appear anywhere relative to query terms.
+    Inserts ``search`` when the first positional is not a command name. For
+    search, gathers intermixed options before ``--`` and query tokens (including
+    ``-path:PATTERN``) after it.
     """
     args = list(argv)
     pre_cmd: list[str]
@@ -145,7 +135,7 @@ def route_argv(argv: Sequence[str]) -> list[str]:
         elif arg.startswith("-") and arg != "-" and not _is_query_token(arg):
             skip = arg in _VALUE_OPTIONS
         elif arg in COMMANDS:
-            if arg not in _QUERY_COMMANDS:
+            if arg != "search":
                 return args
             pre_cmd, cmd, rest = args[:idx], arg, args[idx + 1 :]
             break
@@ -155,7 +145,7 @@ def route_argv(argv: Sequence[str]) -> list[str]:
     else:
         return args
 
-    options, positionals = _partition_query_args(rest, _QUERY_VALUE_OPTIONS[cmd])
+    options, positionals = _partition_query_args(rest, _QUERY_VALUE_OPTIONS)
     if positionals:
         return [*pre_cmd, cmd, *options, "--", *positionals]
     return [*pre_cmd, cmd, *options]
@@ -234,10 +224,14 @@ def build_parser() -> argparse.ArgumentParser:  # noqa: PLR0915
     commands = parser.add_subparsers(dest="command", metavar="COMMAND")
 
     def command(
-        name: str, help_text: str, group: Any = commands, level: int = 1
+        name: str,
+        help_text: str,
+        group: Any = commands,
+        level: int = 1,
+        aliases: Sequence[str] = (),
     ) -> argparse.ArgumentParser:
         sub: argparse.ArgumentParser = group.add_parser(
-            name, help=help_text, description=help_text, allow_abbrev=False
+            name, help=help_text, description=help_text, allow_abbrev=False, aliases=aliases
         )
         _add_global_options(sub, level=level)
         return sub
@@ -250,10 +244,6 @@ def build_parser() -> argparse.ArgumentParser:  # noqa: PLR0915
             **kwargs,
         )
 
-    def path_argument(sub: argparse.ArgumentParser) -> None:
-        sub.add_argument("path", nargs="?", help="codebase root (default: git root, or cwd)")
-        sub.add_argument("-p", "--path", dest="path_option", help=argparse.SUPPRESS)
-
     search = command("search", "semantic search (the default command)")
     search.add_argument("query", nargs="+", help="natural language or query syntax")
     path_option(search, action="append", metavar="PATH")
@@ -263,6 +253,7 @@ def build_parser() -> argparse.ArgumentParser:  # noqa: PLR0915
         action="store_true",
         help="with several -p paths, rank all results together instead of per codebase",
     )
+    search.add_argument("--since", metavar="REV", help="only files changed since REV or N.unit.ago")
     search.add_argument("-m", "--mode", choices=("both", "chunk", "file"), default="both")
     search.add_argument("-n", "--limit", type=_positive_int, default=10)
     search.add_argument("-l", "--lang", "--language", dest="lang", metavar="LANG")
@@ -271,15 +262,6 @@ def build_parser() -> argparse.ArgumentParser:  # noqa: PLR0915
         "--exclude", action="append", metavar="PATTERN", help="skip paths containing PATTERN"
     )
     _add_output_options(search)
-
-    changed = command("changed", "search only files changed since a git revision or time")
-    changed.add_argument("query", nargs="+")
-    path_option(changed)
-    changed.add_argument(
-        "--since", default="HEAD~10", help="revision or N.unit.ago (default: HEAD~10)"
-    )
-    changed.add_argument("-n", "--limit", type=_positive_int, default=10)
-    _add_output_options(changed)
 
     similar = command("similar", "find code similar to a snippet")
     similar.add_argument("code", nargs="?", help="snippet; '-' or omitted reads stdin")
@@ -299,19 +281,27 @@ def build_parser() -> argparse.ArgumentParser:  # noqa: PLR0915
     refs.add_argument("--include-definition", action="store_true")
     _add_output_options(refs)
 
-    path_argument(command("status", "show index status"))
-    index = command("index", "update the index incrementally, or rebuild it with --force")
-    path_argument(index)
-    index.add_argument("--force", action="store_true", help="rebuild from scratch")
-    preview = command("preview", "list what would be indexed, without indexing")
-    path_argument(preview)
-    preview.add_argument("--show-files", action="store_true")
-    preview.add_argument("-n", "--limit", type=_positive_int, default=50)
+    path_option(command("status", "show index status"))
+    index = command("index", "index code or audit the sparse vocabulary")
+    path_option(index)
+    index_mode = index.add_mutually_exclusive_group()
+    index_mode.add_argument("--force", action="store_true", help="rebuild from scratch")
+    index_mode.add_argument("--dry-run", action="store_true", help="preview what would be indexed")
+    index_mode.add_argument(
+        "--repair-vocab", action="store_true", help="audit the global vocabulary"
+    )
+    index.add_argument("--show-files", action="store_true", help="with --dry-run, list file paths")
+    index.add_argument("-n", "--limit", type=_positive_int, help="dry-run file limit (default: 50)")
+    index.add_argument("--apply", action="store_true", help="with --repair-vocab, fix mismatches")
+    index.add_argument(
+        "--full", action="store_true", help="with --apply, rebuild all contributions"
+    )
 
-    collections = command("collections", "manage indexed codebases (default: list)")
+    collections = command("collections", "manage indexed codebases (default: ls)")
     actions = collections.add_subparsers(dest="action", metavar="ACTION")
-    command("list", "list indexed codebases", actions, 2)
-    delete = command("delete", "delete one codebase's index", actions, 2)
+    command("ls", "list indexed codebases", actions, 2, aliases=("list",)).set_defaults(action="ls")
+    delete = command("rm", "delete one codebase's index", actions, 2, aliases=("delete",))
+    delete.set_defaults(action="rm")
     target = delete.add_mutually_exclusive_group(required=True)
     target.add_argument("--path", help="codebase root")
     target.add_argument("--id", dest="collection_id", help="collection ID, for orphans")
@@ -322,10 +312,6 @@ def build_parser() -> argparse.ArgumentParser:  # noqa: PLR0915
     retire = command("retire", "remove an unused embedding generation", actions, 2)
     retire.add_argument("fingerprint", help="64-character identity from a collection name")
     retire.add_argument("--apply", action="store_true", help="delete (default: dry run)")
-
-    vocab = command("vocab", "audit or repair the sparse vocabulary")
-    vocab.add_argument("--repair", action="store_true", help="fix mismatches")
-    vocab.add_argument("--full", action="store_true", help="with --repair, rebuild everything")
 
     command("mcp", "run the MCP server on stdio")
     skill = command("skill", "print the bundled agent skill (SKILL.md)")
@@ -346,9 +332,21 @@ def _hits(root: str, results: list[Any]) -> list[Any]:
 
 async def _cmd_search(args: argparse.Namespace, out: Printer) -> int:
     from mcp_codesearch.ops import search as ops  # noqa: PLC0415
+    from mcp_codesearch.ops.models import OpError  # noqa: PLC0415
 
     query = _query(args)
     paths = args.path or []
+    if args.since is not None:
+        if len(paths) > 1 or args.global_rank:
+            raise OpError(
+                "--since cannot be combined with multiple -p paths or --global", "validation"
+            )
+        if args.lang is not None or args.prefix is not None or args.exclude or args.mode != "both":
+            raise OpError(
+                "--since does not support -l, --prefix, --exclude, or -m other than both",
+                "validation",
+            )
+        return await _search_changed(args, out, query, paths[0] if paths else None)
     if len(paths) > 1:
         return await _search_many(args, out, query, paths)
     if args.global_rank:
@@ -482,13 +480,12 @@ def _print_grouped(result: MultiSearchOpResult, out: Printer, query: str) -> Non
             out.hits(_hits(s.abs_path, s.results))
 
 
-async def _cmd_changed(args: argparse.Namespace, out: Printer) -> int:
+async def _search_changed(
+    args: argparse.Namespace, out: Printer, query: str, path: str | None
+) -> int:
     from mcp_codesearch.ops import search as ops  # noqa: PLC0415
 
-    query = _query(args)
-    result = await ops.run_search_changed(
-        query, _target(args.path), since=args.since, limit=args.limit
-    )
+    result = await ops.run_search_changed(query, _target(path), since=args.since, limit=args.limit)
     note = ""
     if not result.changed_files:
         note = f"no files changed since '{args.since}'"
@@ -588,7 +585,7 @@ async def _cmd_refs(args: argparse.Namespace, out: Printer) -> int:
 
 
 def _target(explicit: str | None) -> str:
-    """Resolve an optional ``-p``/positional path, rejecting an empty one."""
+    """Resolve an optional ``-p`` path, rejecting an empty one."""
     from mcp_codesearch.ops.models import OpError  # noqa: PLC0415
 
     if explicit is not None and not explicit.strip():
@@ -596,28 +593,31 @@ def _target(explicit: str | None) -> str:
     return resolve_target_path(explicit)
 
 
-def _explicit_path(args: argparse.Namespace) -> str:
-    from mcp_codesearch.ops.models import OpError  # noqa: PLC0415
-
-    if args.path is not None and args.path_option is not None:
-        raise OpError("give the path either as an argument or with -p, not both", "validation")
-    return _target(args.path if args.path is not None else args.path_option)
-
-
 async def _cmd_status(args: argparse.Namespace, out: Printer) -> int:
     from mcp_codesearch.ops import indexing as ops  # noqa: PLC0415
     from mcp_codesearch.ops.reports import format_status  # noqa: PLC0415
 
-    status = await ops.run_index_status(_explicit_path(args))
+    status = await ops.run_index_status(_target(args.path))
     out.emit(status, lambda: format_status(status, "Run 'codesearch index' to index it."))
     return 0
 
 
 async def _cmd_index(args: argparse.Namespace, out: Printer) -> int:
     from mcp_codesearch.ops import indexing as ops  # noqa: PLC0415
-    from mcp_codesearch.ops.models import IndexInfo  # noqa: PLC0415
+    from mcp_codesearch.ops.models import IndexInfo, OpError  # noqa: PLC0415
 
-    result = await ops.run_index(_explicit_path(args), force=args.force)
+    if not args.dry_run and (args.show_files or args.limit is not None):
+        raise OpError("--show-files and --limit require --dry-run", "validation")
+    if not args.repair_vocab and (args.apply or args.full):
+        raise OpError("--apply and --full require --repair-vocab", "validation")
+    if args.repair_vocab:
+        if args.path is not None:
+            raise OpError("--repair-vocab is global and does not accept -p", "validation")
+        return await _repair_vocab(args, out)
+    if args.dry_run:
+        return await _preview_index(args, out)
+
+    result = await ops.run_index(_target(args.path), force=args.force)
     if out.is_json:
         out.json(
             {
@@ -643,11 +643,12 @@ async def _cmd_index(args: argparse.Namespace, out: Printer) -> int:
     return 0
 
 
-async def _cmd_preview(args: argparse.Namespace, out: Printer) -> int:
+async def _preview_index(args: argparse.Namespace, out: Printer) -> int:
     from mcp_codesearch.ops import indexing as ops  # noqa: PLC0415
     from mcp_codesearch.ops.reports import format_preview  # noqa: PLC0415
 
-    result = await ops.run_preview_index(_explicit_path(args))
+    result = await ops.run_preview_index(_target(args.path))
+    limit = args.limit or 50
     if out.is_json:
         payload: dict[str, Any] = {
             "path": result.path,
@@ -656,10 +657,10 @@ async def _cmd_preview(args: argparse.Namespace, out: Printer) -> int:
             "languages": {lang: len(f) for lang, f in result.files_by_language.items()},
         }
         if args.show_files:
-            payload["files"] = result.all_files[: args.limit]
+            payload["files"] = result.all_files[:limit]
         out.json(payload)
     else:
-        out.text(format_preview(result, args.show_files, args.limit))
+        out.text(format_preview(result, args.show_files, limit))
     return 0
 
 
@@ -722,47 +723,44 @@ async def _collections_retire(args: argparse.Namespace, out: Printer) -> int:
 
 
 _COLLECTION_ACTIONS: dict[str, Handler] = {
-    "list": _collections_list,
-    "delete": _collections_delete,
+    "ls": _collections_list,
+    "rm": _collections_delete,
     "cleanup": _collections_cleanup,
     "retire": _collections_retire,
 }
 
 
 async def _cmd_collections(args: argparse.Namespace, out: Printer) -> int:
-    return await _COLLECTION_ACTIONS[args.action or "list"](args, out)
+    return await _COLLECTION_ACTIONS[args.action or "ls"](args, out)
 
 
-async def _cmd_vocab(args: argparse.Namespace, out: Printer) -> int:
+async def _repair_vocab(args: argparse.Namespace, out: Printer) -> int:
     from mcp_codesearch.ops import indexing as ops  # noqa: PLC0415
     from mcp_codesearch.ops.models import OpError  # noqa: PLC0415
     from mcp_codesearch.ops.reports import format_vocab_report  # noqa: PLC0415
 
-    stats = await ops.run_repair_vocabulary(repair=args.repair, full=args.full)
+    stats = await ops.run_repair_vocabulary(repair=args.apply, full=args.full)
     if stats.failures:
-        action = "repair" if args.repair else "audit"
+        action = "repair" if args.apply else "audit"
         raise OpError(
             f"vocabulary {action} had {len(stats.failures)} failure(s): "
             + "; ".join(stats.failures),
             "index",
         )
     out.emit(
-        {"repair": args.repair, "full": args.full, **stats.model_dump()},
-        lambda: format_vocab_report(stats, args.repair),
+        {"repair": args.apply, "full": args.full, **stats.model_dump()},
+        lambda: format_vocab_report(stats, args.apply),
     )
     return 0
 
 
 _HANDLERS: dict[str, Handler] = {
     "search": _cmd_search,
-    "changed": _cmd_changed,
     "similar": _cmd_similar,
     "refs": _cmd_refs,
     "status": _cmd_status,
     "index": _cmd_index,
-    "preview": _cmd_preview,
     "collections": _cmd_collections,
-    "vocab": _cmd_vocab,
 }
 
 

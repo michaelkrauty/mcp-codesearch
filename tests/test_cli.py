@@ -114,10 +114,11 @@ def test_cli_and_ops_do_not_import_mcp():
     assert out == "False"
 
 
-def test_help_does_not_load_backends():
+@pytest.mark.parametrize("argv", [["--help"], ["--version"], ["skill"], ["skill", "--path"]])
+def test_cold_commands_do_not_load_backends(argv):
     out = _probe(
         "import sys\nfrom mcp_codesearch import cli\n"
-        "code = cli.main(['--help'])\n"
+        f"code = cli.main({argv!r})\n"
         "print(code, sorted(m for m in ('qdrant_client', 'vector_core', 'mcp', 'asyncio')"
         " if m in sys.modules))"
     )
@@ -198,10 +199,10 @@ def test_option_abbreviations_are_rejected(argv, capsys):
             ["auth", "--prefix", "src", "-path:test"],
             ["search", "--prefix", "src", "--", "auth", "-path:test"],
         ),
-        (["changed", "x", "-path:t"], ["changed", "--", "x", "-path:t"]),
+        (["--since", "status", "x"], ["search", "--since", "status", "--", "x"]),
         (
-            ["changed", "x", "--since", "main", "-path:t"],
-            ["changed", "--since", "main", "--", "x", "-path:t"],
+            ["search", "x", "--since", "main", "-path:t"],
+            ["search", "--since", "main", "--", "x", "-path:t"],
         ),
         (["search", "--", "-path:t"], ["search", "--", "-path:t"]),
         (["refs", "-path:t"], ["refs", "-path:t"]),
@@ -234,7 +235,7 @@ def test_intermixed_options_and_query_tokens_in_changed(monkeypatch, capsys, tmp
         "mcp_codesearch.ops.search.run_search_changed",
         ChangedSearchOpResult(str(tmp_path), "main", {"a.py"}),
     )
-    code, _out, _err = _run(capsys, "changed", "auth", "--since", "main", "-path:test", "-q")
+    code, _out, _err = _run(capsys, "search", "auth", "--since", "main", "-path:test", "-q")
     assert code == 0
     assert run.await_args.args[0] == "auth -path:test"
     assert run.await_args.kwargs["since"] == "main"
@@ -282,6 +283,12 @@ def test_version_and_help(capsys):
     assert _run(capsys, "--version")[:2] == (0, f"codesearch {__version__}\n")
     code, out, _ = _run(capsys, "--help")
     assert code == 0 and "Exit status" in out
+    advertised = {line.split()[0] for line in out.splitlines() if line.startswith("    ")}
+    assert advertised == {
+        "search", "similar", "refs", "index", "status", "collections", "mcp", "skill"
+    }
+    for old in ("changed", "preview", "vocab"):
+        assert _parse(old).query == [old]
 
 
 # --------------------------------------------------------------------------- #
@@ -413,7 +420,7 @@ def test_multi_repo_rejects_single_repo_filters(capsys):
 def test_changed_json_includes_note(monkeypatch, capsys, tmp_path):
     result = ChangedSearchOpResult(str(tmp_path), "main", {"a.py"}, NOTE_INDEX)
     _fake(monkeypatch, "mcp_codesearch.ops.search.run_search_changed", result)
-    code, out, err = _run(capsys, "changed", "retry", "--since", "main", "--json")
+    code, out, err = _run(capsys, "search", "retry", "--since", "main", "--json")
     payload = json.loads(out)
     assert code == 0 and payload["changed_files"] == 1 and payload["results"] == []
     assert "codesearch index --force" in payload["note"] and "\n" not in payload["note"]
@@ -423,8 +430,20 @@ def test_changed_json_includes_note(monkeypatch, capsys, tmp_path):
 def test_changed_without_changes(monkeypatch, capsys, tmp_path):
     result = ChangedSearchOpResult(str(tmp_path), "HEAD", set())
     _fake(monkeypatch, "mcp_codesearch.ops.search.run_search_changed", result)
-    code, out, err = _run(capsys, "changed", "x")
+    code, out, err = _run(capsys, "x", "--since", "HEAD~10")
     assert (code, out) == (0, "") and "no files changed since 'HEAD~10'" in err
+
+
+@pytest.mark.parametrize(
+    "options",
+    [("-p", "a", "-p", "b"), ("--global",), ("-l", "python"), ("--prefix", "src"),
+     ("--exclude", "test"), ("-m", "file")],
+)
+def test_since_rejects_incompatible_options(options, monkeypatch, capsys):
+    run = _fake(monkeypatch, "mcp_codesearch.ops.search.run_search_changed")
+    code, out, err = _run(capsys, "q", "--since", "main", *options, "--json")
+    assert (code, out) == (2, "") and "--since" in err
+    run.assert_not_awaited()
 
 
 @pytest.mark.parametrize("source", ["inline", "file", "stdin", "dash"])
@@ -474,7 +493,7 @@ def test_refs_json(monkeypatch, capsys, tmp_path):
 def test_status_json_and_explicit_path(monkeypatch, capsys, tmp_path):
     status = {"indexed": False, "path": "/p", "embedding_identity": {}}
     run = _fake(monkeypatch, "mcp_codesearch.ops.indexing.run_index_status", status)
-    code, out, _ = _run(capsys, "status", "/p", "--json")
+    code, out, _ = _run(capsys, "status", "-p", status["path"], "--json")
     assert code == 0 and json.loads(out) == status
     assert run.await_args.args == ("/p",)
 
@@ -497,18 +516,34 @@ def test_index_text_and_json(monkeypatch, capsys, tmp_path):
 def test_preview_json(monkeypatch, capsys, tmp_path):
     result = PreviewOpResult(str(tmp_path), 3, 30, {"python": ["b.py", "a.py"], "go": ["m.go"]})
     _fake(monkeypatch, "mcp_codesearch.ops.indexing.run_preview_index", result)
-    code, out, _ = _run(capsys, "preview", "--show-files", "-n", "2", "--json")
+    code, out, _ = _run(capsys, "index", "--dry-run", "--show-files", "-n", "2", "--json")
     payload = json.loads(out)
     assert code == 0 and payload["languages"] == {"python": 2, "go": 1}
     assert payload["files"] == ["a.py", "b.py"]
 
 
-def test_collections_list_and_delete(monkeypatch, capsys):
+@pytest.mark.parametrize(
+    "options",
+    [("--dry-run", "--force"), ("--dry-run", "--repair-vocab"), ("--force", "--repair-vocab"),
+     ("--show-files",), ("-n", "4"), ("--apply",), ("--full",), ("--repair-vocab", "-p", ".")],
+)
+def test_index_rejects_incompatible_options(options, monkeypatch, capsys):
+    handlers = [
+        _fake(monkeypatch, f"mcp_codesearch.ops.indexing.{name}")
+        for name in ("run_index", "run_preview_index", "run_repair_vocabulary")
+    ]
+    assert _run(capsys, "index", *options, "--json")[:2] == (2, "")
+    for handler in handlers:
+        handler.assert_not_awaited()
+
+
+@pytest.mark.parametrize(("list_action", "delete_action"), [("ls", "rm"), ("list", "delete")])
+def test_collections_list_and_delete(list_action, delete_action, monkeypatch, capsys):
     listing = CollectionsListResult([CollectionEntry("c1", None, "orphan")])
     _fake(monkeypatch, "mcp_codesearch.ops.collections.run_list_collections", listing)
     code, out, _ = _run(capsys, "collections")
     assert code == 0 and "'codesearch collections cleanup'" in out
-    code, out, _ = _run(capsys, "collections", "list", "--json")
+    code, out, _ = _run(capsys, "collections", list_action, "--json")
     assert json.loads(out)["collections"] == [{"name": "c1", "path": None, "state": "orphan"}]
 
     delete = _fake(
@@ -516,7 +551,7 @@ def test_collections_list_and_delete(monkeypatch, capsys):
         "mcp_codesearch.ops.collections.run_delete_collection",
         DeleteCollectionResult("csg_x", by_id=True, deleted=False),
     )
-    code, out, err = _run(capsys, "collections", "delete", "--id", "csg_x")
+    code, out, err = _run(capsys, "collections", delete_action, "--id", "csg_x")
     assert (code, out) == (1, "") and "no collection csg_x" in err
     assert delete.await_args.args == ("", "csg_x")
 
@@ -552,11 +587,13 @@ def test_vocab_json_and_failures(monkeypatch, capsys):
     run = _fake(
         monkeypatch, "mcp_codesearch.ops.indexing.run_repair_vocabulary", VocabularyRepairStats()
     )
-    code, out, _ = _run(capsys, "vocab", "--json")
+    code, out, _ = _run(capsys, "index", "--repair-vocab", "--full", "--json")
     assert code == 0 and json.loads(out)["repair"] is False
+    run.assert_awaited_once_with(repair=False, full=True)
     run.return_value = VocabularyRepairStats(failures=["c: boom"])
-    code, out, err = _run(capsys, "vocab", "--repair", "--json")
+    code, out, err = _run(capsys, "index", "--repair-vocab", "--apply", "--json")
     assert (code, out) == (1, "") and "c: boom" in err
+    assert run.await_args.kwargs == {"repair": True, "full": False}
 
 
 # --------------------------------------------------------------------------- #
@@ -711,7 +748,7 @@ def test_similar_ctrl_c_while_reading_stdin(monkeypatch, capsys, _isolate):
     [
         ["status", "/a", "-p", "/b"],
         ["index", "/a", "--path", "/b"],
-        ["preview", "/a", "-p", "/a"],
+        ["index", "--dry-run", "-p", ""],
         ["status", ""],
         ["status", "-p", " "],
         ["search", "q", "-p", ""],
@@ -768,6 +805,6 @@ def test_output_survives_undecodable_file_names():
 def test_errors_print_one_prefixed_line_with_indented_details(monkeypatch, capsys):
     error = OpError("Git command failed.\n\nExamples:\n  - HEAD~10", "git")
     _fake(monkeypatch, "mcp_codesearch.ops.search.run_search_changed", raises=error)
-    code, out, err = _run(capsys, "changed", "q")
+    code, out, err = _run(capsys, "q", "--since", "HEAD~10")
     assert (code, out) == (1, "")
     assert err == "codesearch: error: Git command failed.\n  Examples:\n  - HEAD~10\n"

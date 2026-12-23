@@ -32,7 +32,7 @@ def test_readme_install_example_uses_current_vector_core_pin() -> None:
 def test_project_version_is_v1_12_2() -> None:
     pyproject = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))
 
-    assert pyproject["project"]["version"] == "1.12.2"
+    assert pyproject["project"]["version"] == "2.0.0"
 
 
 def test_runtime_version_matches_project_metadata() -> None:

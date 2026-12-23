@@ -170,11 +170,16 @@ async def test_run_index_rejects_missing_path(tmp_path):
     assert exc.value.for_mcp().startswith("Error: Path does not exist")
 
 
-async def test_run_repair_vocabulary_full_requires_repair():
-    with pytest.raises(OpError) as exc:
-        await ops_indexing.run_repair_vocabulary(full=True, deps=_deps())
-    assert exc.value.exit_code == 2
-    assert exc.value.for_mcp() == "Error: full=True requires repair=True."
+@pytest.mark.parametrize("repair", [False, True])
+async def test_run_repair_vocabulary_full_delegates_without_enabling_repair(repair):
+    indexing = _indexing()
+    report = object()
+    indexing.repair_vocabulary = AsyncMock(return_value=report)
+    result = await ops_indexing.run_repair_vocabulary(
+        repair=repair, full=True, deps=_deps(indexing=indexing)
+    )
+    assert result is report
+    indexing.repair_vocabulary.assert_awaited_once_with(repair=repair, full=True)
 
 
 async def test_run_preview_index_groups_by_language(tmp_path):
@@ -687,7 +692,7 @@ async def test_tool_modules_patch_changed_files_seam(monkeypatch, tmp_path):
     from mcp_codesearch.tools import search as search_tools  # noqa: PLC0415
 
     monkeypatch.setattr(search_tools, "_changed_files_since", lambda *a: (set(), ""))
-    out = await search_tools.search_changed("q", path=str(tmp_path))  # not a git repo
+    out = await search_tools.code_search("q", path=str(tmp_path), since="HEAD~10")  # not a git repo
     assert out == "No files changed since 'HEAD~10'."
 
 
@@ -698,6 +703,6 @@ async def test_tool_modules_patch_cleanup_classifier_seam(monkeypatch):
     storage.list_collections = AsyncMock(return_value=["c"])
     monkeypatch.setattr(collection_tools, "get_storage", AsyncMock(return_value=storage))
     monkeypatch.setattr(collection_tools, "_classify_for_cleanup", AsyncMock(return_value="skip"))
-    out = await collection_tools.cleanup_orphans()
+    out = await collection_tools.manage_collections(action="cleanup", dry_run=False)
     assert out.startswith("No orphaned collections found. 0 collection(s)")
     assert "1 collection(s) skipped" in out

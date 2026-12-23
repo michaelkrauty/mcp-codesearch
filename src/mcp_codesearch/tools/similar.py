@@ -50,20 +50,7 @@ async def find_similar(
     exclude_self: bool = True,
     output_format: Literal["text", "json", "markdown"] = "text",
 ) -> str:
-    """
-    Find code similar to the provided snippet.
-
-    Args:
-        code: Code snippet to find similar code for
-        path: Root path of codebase to search (defaults to current directory)
-        limit: Max results to return (default 10)
-        language: Filter by language (python, typescript, etc.)
-        exclude_self: If True, excludes exact matches of the input code (default True)
-        output_format: Output format - "text" (default), "json", or "markdown"
-
-    Returns:
-        Similar code snippets ranked by similarity score
-    """
+    """Find code like a snippet, excluding exact matches unless exclude_self is false."""
     try:
         result = await ops.run_find_similar(
             code,
@@ -91,19 +78,7 @@ async def find_references(
     include_definition: bool = False,
     output_format: Literal["text", "json", "markdown"] = "text",
 ) -> str:
-    """
-    Find all usages/references of a symbol (function, class, variable).
-
-    Args:
-        symbol: Name of the function, class, or variable to find references for
-        path: Root path of codebase to search (defaults to current directory)
-        limit: Max results to return (default 20)
-        include_definition: If True, includes the symbol's definition in results
-        output_format: Output format - "text" (default), "json", or "markdown"
-
-    Returns:
-        List of code locations where the symbol is referenced
-    """
+    """Find indexed uses of a symbol, optionally including its definition."""
     try:
         result = await ops.run_find_references(
             symbol, path, limit=limit, include_definition=include_definition, deps=_deps()

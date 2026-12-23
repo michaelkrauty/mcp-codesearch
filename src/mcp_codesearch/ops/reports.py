@@ -118,7 +118,7 @@ def format_collections(result: CollectionsListResult, cleanup_hint: str) -> str:
             "",
             f"Summary: {counts['valid']} valid, {counts['missing']} missing, "
             f"{counts['orphan']} orphaned",
-            f"Tip: Run {cleanup_hint} to remove stale collections.",
+            f"Tip: Run {cleanup_hint} to preview orphan cleanup.",
         ]
     if result.retained:
         lines.append("\nRetained embedding generations (excluded from repair and cleanup):")

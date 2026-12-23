@@ -107,7 +107,7 @@ class EmbeddingDimMismatchError(Exception):
     index unusable: Qdrant rejects every query and upsert because the vector
     sizes no longer match. Rather than surfacing that cryptic dimension error
     deep inside a search, indexing refuses to touch the collection and points
-    the user at ``force_reindex`` to rebuild it with the current model.
+    the user at ``index_codebase(force=True)`` to rebuild it with the current model.
     """
 
     def __init__(self, collection: str, expected: int, actual: int) -> None:
@@ -130,7 +130,7 @@ class EmbeddingModelMismatchError(Exception):
     every Qdrant upsert and query succeeds — but query vectors and stored
     vectors come from incompatible embedding spaces, so search results are
     quietly meaningless. The model name recorded in collection metadata lets
-    indexing refuse the reuse and point the user at ``force_reindex`` instead.
+    indexing refuse the reuse and point the user at ``index_codebase(force=True)`` instead.
     """
 
     def __init__(self, collection: str, expected: str, actual: Any) -> None:
@@ -296,7 +296,7 @@ class QdrantStorage:
     async def delete_collection(self, name: str) -> None:
         """Delete collection."""
         # Qdrant drops payload indexes with the collection; forget the
-        # cached state so a same-process recreate (e.g. force_reindex)
+        # cached state so a same-process recreate (e.g. a forced rebuild)
         # re-creates the text indexes instead of skipping them.
         self._text_indexed_collections.discard(name)
         self._text_index_failed_collections.discard(name)

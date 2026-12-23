@@ -39,21 +39,26 @@ The opt-in `VECTOR_EMBEDDING_INPUT_ENCODING=token_ids` mode requires the `tokeni
 codesearch "retry with exponential backoff"      # search the current git repository
 codesearch auth middleware -n 5 -l python         # unquoted words form one query
 codesearch "rate limit" -p repo_a -p repo_b --global
-codesearch changed "error handling" --since main
+codesearch search "error handling" --since main
 codesearch similar -F snippet.py
 codesearch refs UserService
 codesearch status
 codesearch index --force
+codesearch index --dry-run --show-files
+codesearch index --repair-vocab
+codesearch collections ls
 codesearch collections cleanup          # dry run; add --apply to delete
 ```
 
 A query that is not a command name runs a search (`codesearch -- status` searches for the word "status"). The first search indexes the codebase; later calls update the index incrementally. Without `-p`, commands use the enclosing git repository root, or the current directory outside a repository.
 
-For scripts and agents, `--json` prints one JSON object on stdout, including when nothing matches, while index updates, hints, and warnings go to stderr (`-q` silences them) and also appear as JSON fields. `--files` prints matching file paths only. Global options (`--json`, `-q`, `-v`, `--no-color`) work before or after the command. Exit status is `0` on success (including no results), `1` on a runtime failure, `2` on invalid usage, and `130` when interrupted; on any failure stdout is empty and the details go to stderr. Destructive maintenance (`collections cleanup`, `collections retire`) is a dry run unless `--apply` is given.
+For scripts and agents, `--json` prints one JSON object on stdout, including when nothing matches, while index updates, hints, and warnings go to stderr (`-q` silences them) and also appear as JSON fields. `--files` prints matching file paths only. Global options (`--json`, `-q`, `-v`, `--no-color`) work before or after the command. Exit status is `0` on success (including no results), `1` on a runtime failure, `2` on invalid usage, and `130` when interrupted; on any failure stdout is empty and the details go to stderr. Collection cleanup, retirement, and vocabulary repair are read-only unless `--apply` is given. Use `codesearch <cmd> --help` for command options.
 
 `codesearch skill` prints a usage guide for coding agents (the same file as [`skills/codesearch/SKILL.md`](skills/codesearch/SKILL.md)); `codesearch skill --path` prints where it is installed.
 
 ### MCP server
+
+Run `codesearch mcp` (or `mcp-codesearch`) to start the stdio server.
 
 ```bash
 # Register with Claude Code:
@@ -90,32 +95,16 @@ claude mcp add codesearch -- mcp-codesearch
 - **Query Preprocessing**: Synonym expansion (`fn` → `function`, `db` → `database`)
 - **Flexible Ignores**: Nested `.gitignore`, `.git/info/exclude`, and `.codesearchignore` (gitignore syntax) honored at every directory level
 
-## Tools (13 total)
+## MCP Tools (6)
 
-### Search (5)
 | Tool | Description |
 |------|-------------|
-| `code_search` | Main search with auto-indexing |
-| `search_multiple` | Search across multiple codebases |
-| `search_changed` | Search in recently changed files (git-aware) |
+| `code_search` | Search with auto-indexing; use `paths` for multiple codebases or `since` for Git changes |
 | `find_similar` | Find code similar to a snippet |
-| `find_references` | Find all usages of a symbol |
-
-### Index Management (4)
-| Tool | Description |
-|------|-------------|
-| `index_status` | Check indexing status, file count, pending changes, embedding identity |
-| `force_reindex` | Force complete re-indexing |
-| `repair_vocabulary` | Audit or repair sparse-vocabulary consistency from Qdrant |
-| `preview_index` | Preview what would be indexed |
-
-### Collection Management (4)
-| Tool | Description |
-|------|-------------|
-| `list_collections` | List all indexed codebases |
-| `delete_collection` | Remove index for a codebase |
-| `cleanup_orphans` | Remove orphaned collections |
-| `retire_embedding_generation` | Remove the data of an unused embedding generation (dry run by default) |
+| `find_references` | Find indexed uses of a symbol |
+| `index_codebase` | Index incrementally, rebuild with `force`, preview with `dry_run`, or audit and repair with `repair_vocab` |
+| `index_status` | Check file count, pending changes, and embedding identity |
+| `manage_collections` | List, delete, clean up, or retire collections; cleanup and retirement preview by default |
 
 ## Query Syntax
 
@@ -216,15 +205,15 @@ Search results boosted/demoted by path:
 
 ## Git Integration
 
-`search_changed` searches only files changed since a git revision or time. The
+`code_search(since=...)` and `codesearch search --since REV QUERY` search only files changed since a Git revision or time. The
 changed-file set is applied as a retrieval-layer filter, so results are ranked
 within the changed files rather than intersected against a bounded whole-codebase
 candidate pool (change sets over 500 files fall back to post-filtering).
 ```bash
-search_changed("auth logic", since="HEAD~5")
-search_changed("database", since="main")
-search_changed("fix", since="abc123")
-search_changed("config", since="3.days.ago")
+code_search("auth logic", since="HEAD~5")
+code_search("database", since="main")
+code_search("fix", since="abc123")
+code_search("config", since="3.days.ago")
 ```
 
 ## Configuration
@@ -238,7 +227,7 @@ search_changed("config", since="3.days.ago")
 | `VECTOR_EMBEDDING_CACHE_NAMESPACE` | *(unset)* | Stable deployed model revision; setting it enables persistent exact-input embedding reuse |
 | `VECTOR_EMBEDDING_GLOBAL_CONCURRENCY` | `0` | Active embedding HTTP attempts across local MCP processes; `0` disables the global limit |
 
-> **Changing the embedding model.** Restart the MCP server after changing embedding configuration. The next search builds a separate index from source files, with its own sparse vocabulary; no `force_reindex` is required. The embedding identity includes the model, deployment namespace, endpoint, verified vector dimension, and input preprocessing. Previous collections and vocabulary databases are retained, including legacy indexes whose provenance is unknown. `list_collections` shows retained generations, while status, repair, deletion, and orphan cleanup operate only on the configured identity. Returning to a previous configuration reuses that generation after reconciling source edits and deletions. Change `VECTOR_EMBEDDING_CACHE_NAMESPACE` whenever the same model name serves different weights or behavior.
+> **Changing the embedding model.** Restart the MCP server after changing embedding configuration. The next search builds a separate index from source files, with its own sparse vocabulary; no forced rebuild is required. The embedding identity includes the model, deployment namespace, endpoint, verified vector dimension, and input preprocessing. Previous collections and vocabulary databases are retained, including legacy indexes whose provenance is unknown. `manage_collections()` shows retained generations, while status, repair, deletion, and orphan cleanup operate only on the configured identity. Returning to a previous configuration reuses that generation after reconciling source edits and deletions. Change `VECTOR_EMBEDDING_CACHE_NAMESPACE` whenever the same model name serves different weights or behavior.
 
 The storage identity also includes the indexing-representation suffix `:codesearch-source-v1` in its preprocessing field. This suffix is applied once and remains frozen for a storage instance; it does not alter the embedding client's identity or cache keys. Changing the source policy selects a separate collection and vocabulary even when the embedding model and source files are unchanged. Collection metadata records `source_policy_version`. Full-source generations are rebuilt from source files, never from earlier truncated payloads; unavailable source roots and their retained generations remain untouched.
 
@@ -268,7 +257,7 @@ cache_namespace = "code-v1"
 
 ### Retiring a generation
 
-`retire_embedding_generation(fingerprint)` lists the collections, vocabulary, and journal entries of a generation you no longer need; pass `dry_run=False` to delete them. The fingerprint is the 64-character part of the collection name in `list_collections`. The active generation is refused, and if any collection or lock in the generation is still in use, nothing is deleted. Stop servers still configured for the old generation first.
+`manage_collections(action="retire", fingerprint=...)` lists the collections, vocabulary, and journal entries of a generation you no longer need; pass `dry_run=False` to delete them. The fingerprint is the 64-character part of the collection name shown by `manage_collections()`. The active generation is refused, and if any collection or lock in the generation is still in use, nothing is deleted. Stop servers still configured for the old generation first.
 
 Codesearch-specific settings (configured via environment variables with the `CODESEARCH_` prefix):
 
@@ -304,13 +293,13 @@ durable intent journal; searches run against one settled generation.
 
 ```bash
 # Read-only consistency audit
-repair_vocabulary()
+index_codebase(repair_vocab=true)
 
 # Repair count mismatches and remove registrations with no collection
-repair_vocabulary(repair=true)
+index_codebase(repair_vocab=true, apply=true)
 
 # Reconstruct every live contribution, including same-count frequency drift
-repair_vocabulary(repair=true, full=true)
+index_codebase(repair_vocab=true, apply=true, full=true)
 ```
 
 Qdrant's stored sparse indices are authoritative during reconstruction, so the
@@ -334,7 +323,7 @@ File discovery honors gitignore-syntax exclude rules at **every** directory leve
 
 Ignored directories are pruned during traversal, so excluded subtrees cost nothing. The global `core.excludesFile` is intentionally not consulted, so indexing stays reproducible regardless of per-machine git configuration.
 
-Complete coverage applies to discovered UTF-8 source: hidden paths, symlinks, dependency/build directories, unsupported extensions, empty or unreadable files and ordinary files above `VECTOR_MAX_FILE_SIZE_KB` (default 500 KB) remain outside discovery. Invalid UTF-8 is skipped with an explicit warning rather than replaced with invented source characters; original newline sequences are preserved. Notebook coverage remains code-cell-only. Use `preview_index` to inspect the selected files before indexing.
+Complete coverage applies to discovered UTF-8 source: hidden paths, symlinks, dependency/build directories, unsupported extensions, empty or unreadable files and ordinary files above `VECTOR_MAX_FILE_SIZE_KB` (default 500 KB) remain outside discovery. Invalid UTF-8 is skipped with an explicit warning rather than replaced with invented source characters; original newline sequences are preserved. Notebook coverage remains code-cell-only. Use `index_codebase(dry_run=True)` to inspect the selected files before indexing.
 
 ## Storage
 

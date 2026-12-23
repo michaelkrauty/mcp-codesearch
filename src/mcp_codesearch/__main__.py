@@ -17,19 +17,12 @@ DESCRIPTION:
     and other MCP clients.
 
 MCP TOOLS PROVIDED:
-    code_search       Search indexed codebases semantically
-    search_multiple   Search across multiple codebases
-    search_changed    Search in recently changed files (git-aware)
-    find_similar      Find code similar to a snippet
-    find_references   Find all usages of a symbol
-    force_reindex     Re-index a codebase
-    repair_vocabulary Audit or repair the sparse vocabulary
-    index_status      Check indexing status
-    list_collections  List indexed codebases
-    preview_index     Preview what would be indexed
-    delete_collection Delete an indexed codebase
-    cleanup_orphans   Remove orphaned collections
-    retire_embedding_generation  Remove an unused embedding generation
+    code_search        Search by meaning, across codebases, or in changed files
+    find_similar       Find code similar to a snippet
+    find_references    Find references to a symbol
+    index_codebase     Update, rebuild, preview, or repair vocabulary
+    index_status       Check indexing status
+    manage_collections List, delete, clean up, or retire collections
 
 SEARCH SYNTAX:
     function:name    Search for function by name

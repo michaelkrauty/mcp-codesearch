@@ -49,39 +49,18 @@ from mcp_codesearch.singletons import (  # noqa: E402, F401
 
 # Expected tools for verification (catches silent import failures)
 EXPECTED_TOOLS = [
-    "list_collections",
-    "delete_collection",
-    "cleanup_orphans",
-    "retire_embedding_generation",
+    "manage_collections",
     "index_status",
-    "force_reindex",
-    "repair_vocabulary",
-    "preview_index",
+    "index_codebase",
     "code_search",
-    "search_multiple",
-    "search_changed",
     "find_similar",
     "find_references",
 ]
 
-# Re-export tools for backward compatibility with tests
-from mcp_codesearch.tools.collections import (  # noqa: E402, F401
-    cleanup_orphans,
-    delete_collection,
-    list_collections,
-    retire_embedding_generation,
-)
-from mcp_codesearch.tools.indexing import (  # noqa: E402, F401
-    force_reindex,
-    index_status,
-    preview_index,
-    repair_vocabulary,
-)
-from mcp_codesearch.tools.search import (  # noqa: E402, F401
-    code_search,
-    search_changed,
-    search_multiple,
-)
+# Re-export the public tools.
+from mcp_codesearch.tools.collections import manage_collections  # noqa: E402, F401
+from mcp_codesearch.tools.indexing import index_codebase, index_status  # noqa: E402, F401
+from mcp_codesearch.tools.search import code_search  # noqa: E402, F401
 from mcp_codesearch.tools.similar import (  # noqa: E402, F401
     find_references,
     find_similar,

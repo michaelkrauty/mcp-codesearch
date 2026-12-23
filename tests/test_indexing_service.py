@@ -388,7 +388,7 @@ class TestAutoIndexDimMismatchSurface:
         files, chunks, stats, error = await helpers.auto_index("/home/user/proj")
 
         assert (files, chunks, stats) == (0, 0, None)
-        assert 'force_reindex(path="/home/user/proj")' in error
+        assert "index_codebase(" in error and "force=True)" in error
         assert "different embedding model" in error
 
 
@@ -549,7 +549,7 @@ class TestAutoIndexModelMismatchSurface:
         files, chunks, stats, error = await helpers.auto_index("/home/user/proj")
 
         assert (files, chunks, stats) == (0, 0, None)
-        assert 'force_reindex(path="/home/user/proj")' in error
+        assert "index_codebase(" in error and "force=True)" in error
         assert "different embedding model" in error
         assert "meaningless" in error
 

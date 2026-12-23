@@ -1,12 +1,4 @@
-"""Core search operations.
-
-Tools:
-- code_search: Semantic code search with auto-indexing
-- search_multiple: Search across multiple codebases
-- search_changed: Search only in files changed since a commit
-
-Thin MCP wrappers over :mod:`mcp_codesearch.ops.search`; output text is unchanged.
-"""
+"""MCP adapter for semantic search."""
 
 from __future__ import annotations
 
@@ -58,6 +50,9 @@ def _deps() -> Deps:
 async def code_search(
     query: str,
     path: str = ".",
+    paths: list[str] | None = None,
+    global_ranking: bool = False,
+    since: str | None = None,
     mode: Literal["file", "chunk", "both"] = "both",
     limit: int = 10,
     language: str | None = None,
@@ -65,29 +60,36 @@ async def code_search(
     exclude_paths: list[str] | None = None,
     output_format: Literal["text", "json", "markdown"] = "text",
 ) -> str:
-    """
-    Semantic code search. Auto-indexes on first use, incrementally updates thereafter.
+    """Search code by meaning, automatically updating the index.
 
-    Args:
-        query: Natural language description of what you're looking for.
-               Supports special syntax:
-               - function:name or fn:name - search for specific function
-               - class:name or cls:name - search for specific class
-               - struct:name - search for specific struct (Rust, C, Go)
-               - path:prefix - filter to paths starting with prefix
-               - -path:pattern - exclude paths containing pattern
-        path: Root path of codebase (defaults to current directory)
-        mode: "file", "chunk" (function/class level), or "both" (combined)
-        limit: Max results to return (default 10)
-        language: Filter by language (python, typescript, etc.)
-        path_prefix: Only return results from paths starting with prefix (e.g., "src/")
-        exclude_paths: Exclude paths containing these strings (e.g., ["test", "vendor"])
-        output_format: Output format - "text", "json", or "markdown"
-
-    Returns:
-        Formatted search results with file paths and relevant code
+    Use paths for multiple codebases (optionally fused with global_ranking).
+    Use since for changed files in one Git repository with default filters.
+    Queries can include fn:, class:, path:, and -path: terms.
     """
     try:
+        if since is not None:
+            if paths or global_ranking:
+                raise OpError(
+                    "Error: since cannot be combined with paths or global_ranking.", "validation"
+                )
+            if mode != "both" or any(v is not None for v in (language, path_prefix, exclude_paths)):
+                raise OpError(
+                    "Error: since needs mode='both' and no language, path_prefix or exclude_paths.",
+                    "validation",
+                )
+            return await _search_changed(query, path, since, limit, output_format)
+        if paths is not None:
+            if not paths:
+                raise OpError("Error: paths cannot be empty.", "validation")
+            if path != ".":
+                raise OpError("Error: specify either path or paths, not both.", "validation")
+            if path_prefix is not None or exclude_paths is not None:
+                return "Error: path_prefix and exclude_paths require a single path, not paths."
+            return await _search_multiple(
+                query, paths, mode, limit, language, output_format, global_ranking
+            )
+        if global_ranking:
+            raise OpError("Error: global_ranking requires paths.", "validation")
         result = await ops.run_code_search(
             query,
             path,
@@ -106,55 +108,25 @@ async def code_search(
     return index_msg + result.response.to_output()
 
 
-@mcp.tool()
-@tool_error_handler
-async def search_multiple(
+async def _search_multiple(
     query: str,
     paths: list[str],
-    mode: Literal["file", "chunk", "both"] = "both",
-    limit: int = 10,
-    language: str | None = None,
-    output_format: Literal["text", "json", "markdown"] = "text",
-    global_ranking: bool = False,
+    mode: Literal["file", "chunk", "both"],
+    limit: int,
+    language: str | None,
+    output_format: Literal["text", "json", "markdown"],
+    global_ranking: bool,
 ) -> str:
-    """
-    Search across multiple codebases concurrently.
-
-    Each codebase is indexed (incrementally, when needed) and searched in parallel, so
-    overall latency is bounded by the slowest codebase rather than the sum of them all.
-
-    Args:
-        query: Natural language description of what you're looking for
-        paths: List of codebase paths to search (e.g., ["./repo1", "./repo2"])
-        mode: "file" for file-level, "chunk" for function/class level, "both" for combined
-        limit: Max results per codebase (also the cap on fused results when
-            global_ranking is True)
-        language: Filter by language (python, typescript, etc.)
-        output_format: Output format - "text", "json", or "markdown"
-        global_ranking: When False (default), results are grouped under one
-            "=== path ===" section per codebase. When True, results from every codebase
-            are merged into a single list ranked across codebases with Reciprocal Rank
-            Fusion and tagged by their source codebase — answering "across all my repos,
-            where is the best match?". RRF fuses by rank position, so it is robust to the
-            fact that raw similarity scores from different collections are not directly
-            comparable.
-
-    Returns:
-        Results grouped per codebase (default) or a single globally-ranked list.
-    """
-    try:
-        result = await ops.run_search_multiple(
-            query,
-            paths,
-            mode=mode,
-            limit=limit,
-            language=language,
-            output_format=output_format,
-            global_ranking=global_ranking,
-            deps=_deps(),
-        )
-    except OpError as e:
-        return e.for_mcp()
+    result = await ops.run_search_multiple(
+        query,
+        paths,
+        mode=mode,
+        limit=limit,
+        language=language,
+        output_format=output_format,
+        global_ranking=global_ranking,
+        deps=_deps(),
+    )
     if global_ranking:
         return _format_global(result.hits, output_format, result.skipped)
     return "\n\n".join(_format_section(section) for section in result.sections)
@@ -274,43 +246,19 @@ def _format_global_markdown(
     return "\n".join(lines)
 
 
-@mcp.tool()
-@tool_error_handler
-async def search_changed(
+async def _search_changed(
     query: str,
-    path: str = ".",
-    since: str = "HEAD~10",
-    limit: int = 10,
-    output_format: Literal["text", "json", "markdown"] = "text",
+    path: str,
+    since: str,
+    limit: int,
+    output_format: Literal["text", "json", "markdown"],
 ) -> str:
-    """
-    Search only in files that have changed since a given commit or time.
-
-    The changed-file set is pushed into the retrieval layer as a Qdrant
-    payload filter, so ranking happens within the changed files only and
-    a match cannot be lost below a candidate pool. For very large change
-    sets (over 500 files) the tool falls back to post-filtering a
-    bounded candidate pool to keep filter payloads small.
-
-    Args:
-        query: Natural language description of what you're looking for
-        path: Root path of git repository (defaults to current directory)
-        since: Git revision or time to compare against (e.g., "HEAD~10", "main", "3.days.ago")
-        limit: Max results to return (default 10)
-        output_format: Output format - "text" (default), "json", or "markdown"
-
-    Returns:
-        Search results filtered to changed files
-    """
-    try:
-        result = await ops.run_search_changed(query, path, since=since, limit=limit, deps=_deps())
-    except OpError as e:
-        return e.for_mcp()
+    result = await ops.run_search_changed(query, path, since=since, limit=limit, deps=_deps())
     if not result.changed_files:
         return f"No files changed since '{since}'."
     index_msg = brief_index_message(result.index)
     if not result.results:
-        return index_msg + ops.changed_no_match_message(result, "force_reindex")
+        return index_msg + ops.changed_no_match_message(result, "index_codebase(force=True)")
     header = (
         f"Found {len(result.results)} result(s) in {len(result.changed_files)} "
         f"changed files (since '{since}'):\n\n"

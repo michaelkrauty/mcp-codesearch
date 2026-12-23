@@ -1,4 +1,4 @@
-"""Unit tests for ``search_multiple``: concurrency, per-codebase grouping, and the
+"""Unit tests for ``code_search(paths=...)``: concurrency, per-codebase grouping, and the
 cross-codebase ``global_ranking`` path.
 
 These tests mock the heavy boundaries (auto-indexing, the search service, the
@@ -24,7 +24,7 @@ from mcp_codesearch.tools.search import (
     _format_global,
     _global_key,
     _SourcedResult,
-    search_multiple,
+    code_search,
 )
 
 MOD = "mcp_codesearch.tools.search"
@@ -73,7 +73,7 @@ def _boundaries(
     get_search_service: AsyncMock | None = None,
     search_codebase: AsyncMock | None = None,
 ) -> Iterator[None]:
-    """Patch every external boundary ``search_multiple`` touches.
+    """Patch every external boundary ``code_search(paths=...)`` touches.
 
     The storage/embedder/vocabulary singletons are always replaced with trivial async
     mocks; callers override only the pieces a given test cares about.
@@ -134,7 +134,7 @@ async def test_grouped_preserves_input_order_under_concurrency(tmp_path):
         auto_index=AsyncMock(return_value=(0, 0, _stats(), "")),
         get_search_service=AsyncMock(return_value=svc),
     ):
-        out = await search_multiple(query="anything", paths=[a, b])
+        out = await code_search(query="anything", paths=[a, b])
 
     assert out.index(f"=== {a} ===") < out.index(f"=== {b} ===")
     assert f"HIT::{a}" in out and f"HIT::{b}" in out
@@ -172,7 +172,7 @@ async def test_grouped_runs_concurrently(tmp_path):
         auto_index=AsyncMock(return_value=(0, 0, _stats(), "")),
         get_search_service=AsyncMock(return_value=svc),
     ):
-        out = await search_multiple(query="anything", paths=paths)
+        out = await code_search(query="anything", paths=paths)
 
     assert out.count("HIT") == 5
     assert peak == 5, f"expected all 5 searches in flight at once, peak was {peak}"
@@ -194,7 +194,7 @@ async def test_grouped_error_in_one_codebase_isolated(tmp_path):
         auto_index=AsyncMock(side_effect=fake_index),
         get_search_service=AsyncMock(return_value=svc),
     ):
-        out = await search_multiple(query="anything", paths=[a, b])
+        out = await code_search(query="anything", paths=[a, b])
 
     assert "Qdrant unavailable for repo_a" in out
     assert "HIT_B" in out
@@ -217,7 +217,7 @@ async def test_grouped_unexpected_exception_does_not_leak_or_abort(tmp_path):
         auto_index=AsyncMock(return_value=(0, 0, _stats(), "")),
         get_search_service=AsyncMock(return_value=svc),
     ):
-        out = await search_multiple(query="anything", paths=[a, b])
+        out = await code_search(query="anything", paths=[a, b])
 
     assert "Search failed" in out
     assert "boom-internal-detail" not in out  # internal detail not leaked to caller
@@ -238,7 +238,7 @@ async def test_grouped_shows_cached_results(tmp_path):
         auto_index=AsyncMock(return_value=(0, 0, _stats(), "")),
         get_search_service=AsyncMock(return_value=svc),
     ):
-        out = await search_multiple(query="anything", paths=[a])
+        out = await code_search(query="anything", paths=[a])
 
     assert "cached.py" in out
     assert "No results found" not in out
@@ -262,7 +262,7 @@ async def test_global_ranking_merges_and_tags_sources(tmp_path):
         auto_index=AsyncMock(return_value=(0, 0, _stats(), "")),
         search_codebase=AsyncMock(side_effect=fake_codebase),
     ):
-        out = await search_multiple(query="anything", paths=[a, b], global_ranking=True)
+        out = await code_search(query="anything", paths=[a, b], global_ranking=True)
 
     assert "=== " not in out  # single global list, not per-codebase sections
     assert "alpha" in out and "beta" in out and "gamma" in out
@@ -288,7 +288,7 @@ async def test_global_ranking_dedupes_nested_codebase(tmp_path):
         auto_index=AsyncMock(return_value=(0, 0, _stats(), "")),
         search_codebase=AsyncMock(side_effect=fake_codebase),
     ):
-        out = await search_multiple(
+        out = await code_search(
             query="anything",
             paths=[str(parent), str(sub)],
             global_ranking=True,
@@ -315,7 +315,7 @@ async def test_global_ranking_json_shape_and_skipped(tmp_path):
         auto_index=AsyncMock(side_effect=fake_index),
         search_codebase=AsyncMock(side_effect=fake_codebase),
     ):
-        out = await search_multiple(
+        out = await code_search(
             query="anything", paths=[a, b], global_ranking=True, output_format="json"
         )
 
@@ -337,7 +337,7 @@ async def test_global_ranking_all_codebases_failed(tmp_path):
         auto_index=AsyncMock(return_value=(0, 0, None, "Error: boom")),
         search_codebase=AsyncMock(return_value=[]),
     ):
-        out = await search_multiple(query="anything", paths=[a, b], global_ranking=True)
+        out = await code_search(query="anything", paths=[a, b], global_ranking=True)
 
     assert "No results found" in out
     assert "Skipped 2 codebase(s)" in out
@@ -365,7 +365,7 @@ async def test_global_ranking_skipped_order_and_no_leak(tmp_path):
         auto_index=AsyncMock(side_effect=fake_index),
         search_codebase=AsyncMock(side_effect=fake_codebase),
     ):
-        out = await search_multiple(
+        out = await code_search(
             query="anything", paths=[a, b], global_ranking=True, output_format="json"
         )
 

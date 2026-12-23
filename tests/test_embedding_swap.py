@@ -185,7 +185,9 @@ async def test_retire_refuses_active_generation(retired, monkeypatch):
     with pytest.raises(ValueError, match="active"):
         await active.retire_embedding_generation(fingerprint, dry_run=False)
     monkeypatch.setattr(collections_tools, "get_indexing_service", AsyncMock(return_value=active))
-    output = await collections_tools.retire_embedding_generation(fingerprint, dry_run=False)
+    output = await collections_tools.manage_collections(
+        action="retire", fingerprint=fingerprint, dry_run=False
+    )
     assert output.startswith("Error: Cannot retire the active")
     assert len(await active._storage.list_collections()) == 1
 
@@ -198,7 +200,7 @@ async def test_retire_dry_run_changes_nothing(retired, monkeypatch):
     assert str(old._global_vocab.db_path) in result["vocabulary_files"]
     assert result["journal"] == {"index_intents": 1, "journal_metadata": 1}
     monkeypatch.setattr(collections_tools, "get_indexing_service", AsyncMock(return_value=active))
-    output = await collections_tools.retire_embedding_generation(fingerprint)
+    output = await collections_tools.manage_collections(action="retire", fingerprint=fingerprint)
     assert output.startswith("Dry run") and all(name in output for name in names)
     assert sorted(await old._storage.list_collections()) == names
     assert old._global_vocab.db_path.exists()
@@ -213,8 +215,8 @@ async def test_retire_removes_only_that_generation(retired, cache_dir, monkeypat
     for path in sidecars:
         path.touch()
     monkeypatch.setattr(collections_tools, "get_indexing_service", AsyncMock(return_value=active))
-    output = await collections_tools.retire_embedding_generation(
-        old._storage.identity.fingerprint, dry_run=False
+    output = await collections_tools.manage_collections(
+        action="retire", fingerprint=old._storage.identity.fingerprint, dry_run=False
     )
     assert output.startswith("Retired") and all(name in output for name in names)
     assert await old._storage.list_collections() == []

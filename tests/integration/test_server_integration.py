@@ -1,22 +1,19 @@
 """Integration tests for MCP server with real Qdrant and embedding service."""
 
+import inspect
+import json
+import subprocess
 from pathlib import Path
 from uuid import uuid4
-
-import pytest
 
 from mcp_codesearch.server import (
     cleanup_resources,
     code_search,
-    delete_collection,
     find_references,
     find_similar,
-    force_reindex,
+    index_codebase,
     index_status,
-    list_collections,
-    preview_index,
-    search_changed,
-    search_multiple,
+    manage_collections,
 )
 from mcp_codesearch.storage.qdrant import collection_name
 
@@ -44,7 +41,6 @@ from .conftest import requires_full_stack  # noqa: E402 - re-exported for this m
 @requires_full_stack
 class TestCodeSearchIntegration:
     """Integration tests for code_search tool."""
-
     async def test_code_search_with_indexing(self, temp_codebase):
         """Code search indexes and searches codebase."""
         result = await code_search(
@@ -173,7 +169,6 @@ class TestCodeSearchIntegration:
 @requires_full_stack
 class TestIndexStatusIntegration:
     """Integration tests for index_status tool."""
-
     async def test_index_status_unindexed(self, tmp_path):
         """Status of unindexed codebase."""
         # Create a new temp directory that hasn't been indexed
@@ -196,37 +191,34 @@ class TestIndexStatusIntegration:
 
 @requires_full_stack
 class TestForceReindexIntegration:
-    """Integration tests for force_reindex tool."""
-
+    """Integration tests for index_codebase with force."""
     async def test_force_reindex(self, temp_codebase):
         """Force reindex clears and re-indexes."""
         # First index
         await code_search(query="test", path=str(temp_codebase))
 
         # Force reindex
-        result = await force_reindex(path=str(temp_codebase))
+        result = await index_codebase(force=True, path=str(temp_codebase))
 
         assert "Re-indexed" in result or "Indexed" in result
 
 
 @requires_full_stack
 class TestListCollectionsIntegration:
-    """Integration tests for list_collections tool."""
-
+    """Integration tests for the list action."""
     async def test_list_collections(self, temp_codebase):
         """List collections shows indexed codebases."""
         # Index first
         await code_search(query="test", path=str(temp_codebase))
 
         # List collections
-        result = await list_collections()
+        result = await manage_collections()
         assert "codesearch_" in result or "collection" in result.lower()
 
 
 @requires_full_stack
 class TestSearchMultipleIntegration:
-    """Integration tests for search_multiple tool."""
-
+    """Integration tests for code_search with paths."""
     async def test_search_multiple(self, temp_codebase, tmp_path):
         """Search across multiple codebases."""
         # Create second codebase
@@ -234,7 +226,7 @@ class TestSearchMultipleIntegration:
         other.mkdir()
         (other / "file.py").write_text("def other_func(): pass")
 
-        result = await search_multiple(
+        result = await code_search(
             query="function",
             paths=[str(temp_codebase), str(other)],
             limit=3,
@@ -246,17 +238,18 @@ class TestSearchMultipleIntegration:
 
 @requires_full_stack
 class TestPreviewIndexIntegration:
-    """Integration tests for preview_index tool."""
-
+    """Integration tests for index_codebase with dry_run."""
     async def test_preview_index(self, temp_codebase):
         """Preview what would be indexed."""
-        result = await preview_index(path=str(temp_codebase))
+        result = await index_codebase(dry_run=True, path=str(temp_codebase))
 
         assert "files" in result.lower() or "would" in result.lower()
 
     async def test_preview_index_with_files(self, temp_codebase):
         """Preview with file listing."""
-        result = await preview_index(path=str(temp_codebase), show_files=True, limit=10)
+        result = await index_codebase(
+            dry_run=True, path=str(temp_codebase), show_files=True, limit=10
+        )
 
         # Should list some files
         assert ".py" in result or ".ts" in result
@@ -265,7 +258,6 @@ class TestPreviewIndexIntegration:
 @requires_full_stack
 class TestFindSimilarIntegration:
     """Integration tests for find_similar tool."""
-
     async def test_find_similar(self, temp_codebase):
         """Find similar code snippets."""
         # First index
@@ -285,7 +277,6 @@ class TestFindSimilarIntegration:
 @requires_full_stack
 class TestFindReferencesIntegration:
     """Integration tests for find_references tool."""
-
     async def test_find_references(self, temp_codebase):
         """Find references to a symbol."""
         # First index
@@ -304,15 +295,14 @@ class TestFindReferencesIntegration:
 
 @requires_full_stack
 class TestSearchChangedIntegration:
-    """Integration tests for search_changed tool."""
-
+    """Integration tests for code_search with since."""
     async def test_search_changed(self, temp_codebase):
         """Search in changed files."""
         # First index
         await code_search(query="test", path=str(temp_codebase))
 
         # Search changed (might not find anything if no git history)
-        result = await search_changed(
+        result = await code_search(
             query="function",
             path=str(temp_codebase),
             since="HEAD~5",
@@ -325,15 +315,14 @@ class TestSearchChangedIntegration:
 
 @requires_full_stack
 class TestDeleteCollectionIntegration:
-    """Integration tests for delete_collection tool."""
-
+    """Integration tests for the delete action."""
     async def test_delete_collection(self, temp_codebase):
         """Delete a collection."""
         # First index to create collection
         await code_search(query="test", path=str(temp_codebase))
 
         # Delete
-        result = await delete_collection(path=str(temp_codebase))
+        result = await manage_collections(action="delete", path=str(temp_codebase))
 
         assert "Deleted" in result or "deleted" in result
 
@@ -341,30 +330,34 @@ class TestDeleteCollectionIntegration:
 @requires_full_stack
 class TestCleanupResources:
     """Tests for resource cleanup."""
-
     async def test_cleanup_is_callable(self):
         """Cleanup function exists and is async."""
-        import inspect
         assert inspect.iscoroutinefunction(cleanup_resources)
 
 
 @requires_full_stack
 class TestSearchChangedEdgeCases:
-    """Edge case tests for search_changed tool."""
-
+    """Edge case tests for code_search with since."""
     async def test_search_changed_in_git_repo(self, temp_codebase):
         """Search in git repo with history."""
-        import subprocess
-
         # Initialize git repo
         subprocess.run(["git", "init"], cwd=temp_codebase, check=True, capture_output=True)
-        subprocess.run(["git", "config", "user.email", "test@test.com"], cwd=temp_codebase, check=True, capture_output=True)
-        subprocess.run(["git", "config", "user.name", "Test"], cwd=temp_codebase, check=True, capture_output=True)
+        subprocess.run(
+            ["git", "config", "user.email", "tester"],
+            cwd=temp_codebase, check=True, capture_output=True,
+        )
+        subprocess.run(
+            ["git", "config", "user.name", "Test"],
+            cwd=temp_codebase, check=True, capture_output=True,
+        )
         subprocess.run(["git", "add", "."], cwd=temp_codebase, check=True, capture_output=True)
-        subprocess.run(["git", "commit", "-m", "initial"], cwd=temp_codebase, check=True, capture_output=True)
+        subprocess.run(
+            ["git", "commit", "-m", "initial"],
+            cwd=temp_codebase, check=True, capture_output=True,
+        )
 
         # Search in changed files
-        result = await search_changed(
+        result = await code_search(
             query="main",
             path=str(temp_codebase),
             since="HEAD~1",
@@ -375,17 +368,24 @@ class TestSearchChangedEdgeCases:
 
     async def test_search_changed_invalid_revision(self, temp_codebase):
         """Search with invalid revision falls back to searching all files."""
-        import subprocess
-
         # Initialize git repo
         subprocess.run(["git", "init"], cwd=temp_codebase, check=True, capture_output=True)
-        subprocess.run(["git", "config", "user.email", "test@test.com"], cwd=temp_codebase, check=True, capture_output=True)
-        subprocess.run(["git", "config", "user.name", "Test"], cwd=temp_codebase, check=True, capture_output=True)
+        subprocess.run(
+            ["git", "config", "user.email", "tester"],
+            cwd=temp_codebase, check=True, capture_output=True,
+        )
+        subprocess.run(
+            ["git", "config", "user.name", "Test"],
+            cwd=temp_codebase, check=True, capture_output=True,
+        )
         subprocess.run(["git", "add", "."], cwd=temp_codebase, check=True, capture_output=True)
-        subprocess.run(["git", "commit", "-m", "initial"], cwd=temp_codebase, check=True, capture_output=True)
+        subprocess.run(
+            ["git", "commit", "-m", "initial"],
+            cwd=temp_codebase, check=True, capture_output=True,
+        )
 
         # Search with invalid revision - function falls back to searching all indexed files
-        result = await search_changed(
+        result = await code_search(
             query="test",
             path=str(temp_codebase),
             since="totally_invalid_rev_that_does_not_exist_anywhere",
@@ -400,7 +400,7 @@ class TestSearchChangedEdgeCases:
         # Create a non-git directory with a file
         (tmp_path / "file.py").write_text("def test(): pass")
 
-        result = await search_changed(
+        result = await code_search(
             query="test",
             path=str(tmp_path),
             since="HEAD~1",
@@ -411,25 +411,21 @@ class TestSearchChangedEdgeCases:
 
 @requires_full_stack
 class TestCleanupOrphansIntegration:
-    """Integration tests for cleanup_orphans tool."""
-
+    """Integration tests for the cleanup action."""
     async def test_cleanup_orphans_no_orphans(self, temp_codebase, cleanup_scope):
-        """cleanup_orphans keeps a collection whose codebase still exists."""
-        from mcp_codesearch.server import cleanup_orphans
-
+        """The cleanup action keeps a collection whose codebase still exists."""
         await code_search(query="test", path=str(temp_codebase))
         cleanup_scope.add(collection_name(str(Path(temp_codebase).resolve())))
         try:
-            result = await cleanup_orphans()
+            result = await manage_collections(action="cleanup", dry_run=False)
             assert "No orphaned collections found" in result
         finally:
-            await delete_collection(path=str(temp_codebase))
+            await manage_collections(action="delete", path=str(temp_codebase))
 
 
 @requires_full_stack
 class TestOutputFormatsIntegration:
     """Tests for different output formats."""
-
     async def test_code_search_text_format(self, temp_codebase):
         """Code search with text format."""
         result = await code_search(
@@ -442,8 +438,6 @@ class TestOutputFormatsIntegration:
 
     async def test_code_search_json_format_structure(self, temp_codebase):
         """Code search with JSON format returns valid structure."""
-        import json
-
         result = await code_search(
             query="main",
             path=str(temp_codebase),
@@ -473,10 +467,9 @@ class TestOutputFormatsIntegration:
 @requires_full_stack
 class TestDeleteCollectionEdgeCases:
     """Edge case tests for delete_collection."""
-
     async def test_delete_nonexistent_collection(self, tmp_path):
         """Deleting nonexistent collection returns appropriate message."""
-        result = await delete_collection(path=str(tmp_path / "nonexistent"))
+        result = await manage_collections(action="delete", path=str(tmp_path / "nonexistent"))
         assert isinstance(result, str)
 
     async def test_delete_by_collection_id(self, temp_codebase):
@@ -485,18 +478,16 @@ class TestDeleteCollectionEdgeCases:
         await code_search(query="test", path=str(temp_codebase))
 
         # Get collection name
-        from mcp_codesearch.storage.qdrant import collection_name
         col_name = collection_name(str(temp_codebase.resolve()))
 
         # Delete by collection_id
-        result = await delete_collection(collection_id=col_name)
+        result = await manage_collections(action="delete", collection_id=col_name)
         assert isinstance(result, str)
 
 
 @requires_full_stack
 class TestNoResultsScenarios:
     """Tests for scenarios with no results."""
-
     async def test_code_search_no_matches(self, temp_codebase):
         """Code search with query that matches nothing."""
         result = await code_search(
@@ -517,18 +508,19 @@ class TestNoResultsScenarios:
             limit=5,
         )
         assert isinstance(result, str)
-        assert "No references" in str(result) or is_error_result(result) or error_contains(result, "xyzzy")
+        assert "No references" in str(result) or (
+            is_error_result(result) or error_contains(result, "xyzzy")
+        )
 
 
 @requires_full_stack
 class TestSearchMultipleErrorHandling:
     """Tests for search_multiple error handling."""
-
     async def test_search_multiple_with_nonexistent_path(self, temp_codebase, tmp_path):
         """search_multiple handles nonexistent paths gracefully."""
         nonexistent = tmp_path / "does_not_exist"
 
-        result = await search_multiple(
+        result = await code_search(
             query="test",
             paths=[str(temp_codebase), str(nonexistent)],
             limit=3,
@@ -544,7 +536,7 @@ class TestSearchMultipleErrorHandling:
         other.mkdir()
         (other / "file.py").write_text("x = 1")
 
-        result = await search_multiple(
+        result = await code_search(
             query="xyzzy_nonexistent_term_12345",
             paths=[str(temp_codebase), str(other)],
             limit=3,
@@ -556,23 +548,29 @@ class TestSearchMultipleErrorHandling:
 @requires_full_stack
 class TestSearchChangedMoreEdgeCases:
     """More edge cases for search_changed."""
-
     async def test_search_changed_no_matches_in_changed_files(self, temp_codebase):
         """search_changed finds no matches in changed files."""
-        import subprocess
-
         # Initialize git repo
         subprocess.run(["git", "init"], cwd=temp_codebase, check=True, capture_output=True)
-        subprocess.run(["git", "config", "user.email", "test@test.com"], cwd=temp_codebase, check=True, capture_output=True)
-        subprocess.run(["git", "config", "user.name", "Test"], cwd=temp_codebase, check=True, capture_output=True)
+        subprocess.run(
+            ["git", "config", "user.email", "tester"],
+            cwd=temp_codebase, check=True, capture_output=True,
+        )
+        subprocess.run(
+            ["git", "config", "user.name", "Test"],
+            cwd=temp_codebase, check=True, capture_output=True,
+        )
         subprocess.run(["git", "add", "."], cwd=temp_codebase, check=True, capture_output=True)
-        subprocess.run(["git", "commit", "-m", "initial"], cwd=temp_codebase, check=True, capture_output=True)
+        subprocess.run(
+            ["git", "commit", "-m", "initial"],
+            cwd=temp_codebase, check=True, capture_output=True,
+        )
 
         # Index the codebase
         await code_search(query="test", path=str(temp_codebase))
 
         # Search for something that won't match in changed files
-        result = await search_changed(
+        result = await code_search(
             query="xyzzy_absolutely_nonexistent_12345",
             path=str(temp_codebase),
             since="HEAD~1",
@@ -586,18 +584,16 @@ class TestSearchChangedMoreEdgeCases:
 @requires_full_stack
 class TestListCollectionsEdgeCases:
     """Edge cases for list_collections."""
-
     async def test_list_collections_empty(self):
         """list_collections when no collections exist works."""
         # Just verify function works - may or may not have collections
-        result = await list_collections()
+        result = await manage_collections()
         assert isinstance(result, str)
 
 
 @requires_full_stack
 class TestFindSimilarEdgeCases:
     """Edge cases for find_similar."""
-
     async def test_find_similar_no_matches(self, temp_codebase):
         """find_similar with unique code finds no similar code."""
         await code_search(query="test", path=str(temp_codebase))
@@ -627,7 +623,6 @@ class TestFindSimilarEdgeCases:
 @requires_full_stack
 class TestFindReferencesEdgeCases:
     """Edge cases for find_references."""
-
     async def test_find_references_with_definition(self, temp_codebase):
         """find_references with include_definition."""
         await code_search(query="test", path=str(temp_codebase))
