@@ -5,11 +5,10 @@ from pathlib import Path
 from uuid import uuid4
 
 from mcp_codesearch.server import (
-    cleanup_orphans,
     code_search,
-    delete_collection,
     find_references,
     find_similar,
+    manage_collections,
 )
 from mcp_codesearch.singletons import get_storage
 from mcp_codesearch.storage.qdrant import collection_name
@@ -167,7 +166,9 @@ class TestFindReferencesErrorPaths:
             limit=0,
         )
         # Should not error - clamped to default
-        assert not is_error_result(result) or error_contains(result, "not found") or error_contains(result, "no references")
+        assert not is_error_result(result) or (
+            error_contains(result, "not found") or error_contains(result, "no references")
+        )
 
     @requires_full_stack
     async def test_invalid_limit_negative_clamps_to_default(self, temp_codebase):
@@ -180,7 +181,9 @@ class TestFindReferencesErrorPaths:
             limit=-10,
         )
         # Should not error - clamped to default
-        assert not is_error_result(result) or error_contains(result, "not found") or error_contains(result, "no references")
+        assert not is_error_result(result) or (
+            error_contains(result, "not found") or error_contains(result, "no references")
+        )
 
     async def test_path_not_exists(self, tmp_path):
         """Non-existent path returns error."""
@@ -224,7 +227,7 @@ class TestFindReferencesErrorPaths:
 
 
 class TestDeleteCollectionEdgeCases:
-    """Tests for delete_collection edge cases."""
+    """Tests for the delete action's edge cases."""
 
     @requires_qdrant
     async def test_delete_nonexistent_collection_by_path(self, tmp_path):
@@ -233,12 +236,13 @@ class TestDeleteCollectionEdgeCases:
         new_path.mkdir()
         (new_path / "test.py").write_text("print('hi')")
 
-        result = await delete_collection(path=str(new_path))
+        result = await manage_collections(action="delete", path=str(new_path))
         assert "No index found" in result or "not found" in result.lower()
 
     async def test_delete_by_invalid_collection_id(self, tmp_path):
         """Invalid collection ID format returns error."""
-        result = await delete_collection(
+        result = await manage_collections(
+            action="delete",
             path="",  # Empty path
             collection_id="invalid_format_not_codesearch"
         )
@@ -250,7 +254,7 @@ class TestDeleteCollectionEdgeCases:
         """Non-existent collection ID returns error."""
         # A well-formed ID of the current identity for a path never indexed
         never_indexed = collection_name(str((tmp_path / f"never_{uuid4().hex[:8]}").resolve()))
-        result = await delete_collection(path="", collection_id=never_indexed)
+        result = await manage_collections(action="delete", path="", collection_id=never_indexed)
         assert "not found" in result.lower() or "Collection not found" in result
 
     @requires_full_stack
@@ -263,12 +267,12 @@ class TestDeleteCollectionEdgeCases:
         col_name = collection_name(str(Path(temp_codebase).resolve()))
 
         # Delete by collection ID
-        result = await delete_collection(path="", collection_id=col_name)
+        result = await manage_collections(action="delete", path="", collection_id=col_name)
         assert "Deleted" in result
 
 
 class TestCleanupOrphansEdgeCases:
-    """Tests for cleanup_orphans edge cases.
+    """Tests for the cleanup action's edge cases.
 
     Each test lists the collections cleanup may see through ``cleanup_scope``,
     so a run against a real Qdrant never deletes collections it did not create.
@@ -281,11 +285,11 @@ class TestCleanupOrphansEdgeCases:
         indexed = collection_name(str(Path(temp_codebase).resolve()))
         cleanup_scope.add(indexed)
         try:
-            result = await cleanup_orphans()
+            result = await manage_collections(action="cleanup", dry_run=False)
             assert "No orphaned collections found" in result
             assert "1 collection(s) have valid paths" in result
         finally:
-            await delete_collection(collection_id=indexed)
+            await manage_collections(action="delete", collection_id=indexed)
 
     @requires_full_stack
     async def test_cleanup_finds_orphaned_collection(self, temp_codebase, tmp_path, cleanup_scope):
@@ -301,17 +305,17 @@ class TestCleanupOrphansEdgeCases:
 
         shutil.rmtree(orphan_path)
         try:
-            result = await cleanup_orphans()
+            result = await manage_collections(action="cleanup", dry_run=False)
             assert orphan in result
             assert await list_collections_named(orphan) == []
             assert await list_collections_named(valid) == [valid]
         finally:
-            await delete_collection(collection_id=orphan)
-            await delete_collection(collection_id=valid)
+            await manage_collections(action="delete", collection_id=orphan)
+            await manage_collections(action="delete", collection_id=valid)
 
     async def test_cleanup_no_collections(self, cleanup_scope):
         """With nothing in scope, cleanup reports that and touches nothing."""
-        result = await cleanup_orphans()
+        result = await manage_collections(action="cleanup", dry_run=False)
         assert result == "No collections found."
 
 

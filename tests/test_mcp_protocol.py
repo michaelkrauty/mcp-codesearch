@@ -15,6 +15,14 @@ from mcp_codesearch.progress import ToolProgressMiddleware
 from mcp_codesearch.server import EXPECTED_TOOLS, mcp
 
 ROOT = Path(__file__).resolve().parents[1]
+TOOLS = {
+    "code_search",
+    "find_similar",
+    "find_references",
+    "index_codebase",
+    "index_status",
+    "manage_collections",
+}
 
 
 async def assert_safe_tool_dispatch(client: Client) -> None:
@@ -29,6 +37,7 @@ def test_server_uses_public_sdk_v2_metadata() -> None:
     assert isinstance(mcp, MCPServer)
     assert mcp.name == "codesearch"
     assert mcp.version == __version__
+    assert len(EXPECTED_TOOLS) == len(TOOLS) and set(EXPECTED_TOOLS) == TOOLS
 
 
 def test_progress_middleware_rejects_nonpositive_interval() -> None:

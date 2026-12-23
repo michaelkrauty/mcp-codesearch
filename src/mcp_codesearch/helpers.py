@@ -68,7 +68,7 @@ _GIT_SINCE_PATTERN = re.compile(
 _GIT_SINCE_AGO_PATTERN = re.compile(r"^\d+\.(second|minute|hour|day|week|month|year)s?\.ago$")
 
 
-def validate_git_since(since: str) -> tuple[bool, str]:
+def validate_git_since(since: str) -> tuple[bool, str]:  # noqa: PLR0911
     """Validate git 'since' parameter to prevent command injection.
 
     Returns:
@@ -172,7 +172,7 @@ The stored vectors can no longer be searched with the current model, so indexing
 was skipped to avoid Qdrant errors and meaningless results. Rebuild this
 codebase's index with the current model:
 
-  force_reindex(path="{path}")
+  index_codebase(path="{path}", force=True)
 
 Only this codebase's collection is affected; other indexed codebases are left as-is.""",
         )
@@ -190,7 +190,7 @@ to work — but query and stored vectors come from incompatible embedding spaces
 and the results would be meaningless. Indexing was skipped instead. Rebuild this
 codebase's index with the current model:
 
-  force_reindex(path="{path}")
+  index_codebase(path="{path}", force=True)
 
 Only this codebase's collection is affected; other indexed codebases are left as-is.""",
         )
@@ -206,7 +206,7 @@ Only this codebase's collection is affected; other indexed codebases are left as
 The model name and vector dimension still match, but the configured deployment
 identity changed. Rebuild this codebase's index before mixing vectors:
 
-  force_reindex(path="{path}")
+  index_codebase(path="{path}", force=True)
 
 Only this codebase's collection is affected; other indexed codebases are left as-is.""",
         )

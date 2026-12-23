@@ -1,5 +1,18 @@
 # Changelog
 
+## [2.0.0] - 2026-12-22
+
+### Breaking changes
+
+- CLI: `changed` becomes `search --since REV`, `preview` becomes `index --dry-run`, and `vocab` becomes `index --repair-vocab`. Use `--apply` to repair vocabulary and `-p` to set the path for `index` and `status`.
+- MCP: `code_search` replaces `search_multiple` and `search_changed` with `paths` and `since`. `index_codebase` replaces `force_reindex`, `preview_index`, and `repair_vocabulary` with `force`, `dry_run`, and `repair_vocab`. `manage_collections` replaces `list_collections`, `delete_collection`, `cleanup_orphans`, and `retire_embedding_generation` with the `list`, `delete`, `cleanup`, and `retire` actions.
+- MCP orphan cleanup now previews by default. Set `dry_run=False` to delete, as with generation retirement.
+
+### Changed
+
+- `collections ls` and `collections rm` are the primary CLI actions; `list` and `delete` still work as aliases.
+- Shorten the bundled skill and point to command help for details.
+
 ## [1.12.2] - 2026-12-22
 
 ### Changed

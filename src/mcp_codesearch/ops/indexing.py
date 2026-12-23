@@ -42,7 +42,7 @@ async def ensure_index(path: str, deps: Deps = DEFAULT_DEPS) -> IndexInfo:
             raise OpError(error, "index", mcp_message=error)
         return IndexInfo(files, chunks, stats)
 
-    rebuild = f"codesearch index --force {shlex.quote(path)}"
+    rebuild = f"codesearch index --force -p {shlex.quote(path)}"
     try:
         indexing = await deps.indexing_service()
         files, chunks, stats = await indexing.index(path)
@@ -108,13 +108,7 @@ async def run_index(
 async def run_repair_vocabulary(
     *, repair: bool = False, full: bool = False, deps: Deps = DEFAULT_DEPS
 ) -> VocabularyRepairStats:
-    """Audit, or with ``repair`` reconstruct, the global sparse vocabulary."""
-    if full and not repair:
-        raise OpError(
-            "a full rebuild requires repair",
-            "validation",
-            mcp_message="Error: full=True requires repair=True.",
-        )
+    """Audit all collections; with ``repair``, rebuild all if ``full`` or only mismatches."""
     indexing = await deps.indexing_service()
     return await indexing.repair_vocabulary(repair=repair, full=full)
 

@@ -1,17 +1,17 @@
 """Integration tests for indexing functionality with real Qdrant and embeddings."""
 
 import asyncio
+import subprocess
 
 import pytest
 
 from mcp_codesearch.server import (
-    cleanup_orphans,
     code_search,
-    delete_collection,
-    force_reindex,
+    index_codebase,
     index_status,
+    manage_collections,
 )
-from mcp_codesearch.storage.qdrant import collection_name
+from mcp_codesearch.storage.qdrant import QdrantStorage, collection_name
 
 from .conftest import requires_full_stack
 
@@ -35,12 +35,9 @@ def error_contains(result, text: str) -> bool:
 
 class TestIncrementalIndexing:
     """Tests for incremental indexing with file changes."""
-
     @pytest.fixture
     def git_codebase(self, tmp_path):
         """Create a git-initialized codebase for testing."""
-        import subprocess
-
         # Initialize git repo
         subprocess.run(["git", "init"], check=False, cwd=tmp_path, capture_output=True)
         subprocess.run(
@@ -87,7 +84,6 @@ def helper():
 
         # Cleanup
         try:
-            from mcp_codesearch.storage.qdrant import QdrantStorage
             storage = QdrantStorage()
 
             async def cleanup():
@@ -128,7 +124,7 @@ def unique_function_xyzabc():
     return "unique"
 ''')
 
-        # Search again to trigger incremental index (NOT force_reindex which does full)
+        # Search again to trigger incremental index (not a forced rebuild)
         result = await code_search(
             query="unique_function_xyzabc",
             path=str(git_codebase),
@@ -166,7 +162,9 @@ if __name__ == "__main__":
         )
 
         # Should find modified content via incremental indexing
-        assert "special_marker" in result.lower() or "abc123" in result.lower() or "Indexed" in result
+        assert "special_marker" in result.lower() or (
+            "abc123" in result.lower() or "Indexed" in result
+        )
 
     async def test_incremental_delete_file(self, git_codebase):
         """Deleting a file removes it from index via incremental path."""
@@ -252,7 +250,7 @@ def main(): print("modified_marker_xyz")
 
 
 class TestCleanupOrphans:
-    """Tests for cleanup_orphans functionality.
+    """Tests for the cleanup action.
 
     ``cleanup_scope`` limits cleanup to the collections each test creates, so a
     run against a real Qdrant never deletes anything else.
@@ -270,26 +268,23 @@ class TestCleanupOrphans:
         cleanup_scope.add(collection_name(str(tmp_path.resolve())))
 
         try:
-            result = await cleanup_orphans()
+            result = await manage_collections(action="cleanup", dry_run=False)
             assert "No orphaned collections found" in result
         finally:
             # Cleanup the collection we created
-            await delete_collection(path=str(tmp_path))
+            await manage_collections(action="delete", path=str(tmp_path))
 
     async def test_cleanup_empty_database(self, cleanup_scope):
         """Cleanup with no collections in scope reports that."""
-        result = await cleanup_orphans()
+        result = await manage_collections(action="cleanup", dry_run=False)
         assert result == "No collections found."
 
 
 class TestSearchChanged:
-    """Tests for search_changed with git integration."""
-
+    """Tests for changed-file search with git integration."""
     @pytest.fixture
     def git_repo_with_history(self, tmp_path):
         """Create git repo with commit history."""
-        import subprocess
-
         # Initialize git repo
         subprocess.run(["git", "init"], check=False, cwd=tmp_path, capture_output=True)
         subprocess.run(
@@ -333,7 +328,6 @@ def second_function():
 
         # Cleanup
         try:
-            from mcp_codesearch.storage.qdrant import QdrantStorage
             storage = QdrantStorage()
 
             async def cleanup():
@@ -350,9 +344,7 @@ def second_function():
     @requires_full_stack
     async def test_search_changed_finds_recent(self, git_repo_with_history):
         """Search changed finds recently modified files."""
-        from mcp_codesearch.server import search_changed
-
-        result = await search_changed(
+        result = await code_search(
             query="function",
             path=str(git_repo_with_history),
             since="HEAD~1",
@@ -364,14 +356,13 @@ def second_function():
 
     async def test_search_changed_not_git_repo(self, tmp_path):
         """Search changed on non-git directory returns error."""
-        from mcp_codesearch.server import search_changed
-
         # Create non-git directory
         (tmp_path / "test.py").write_text("def test(): pass")
 
-        result = await search_changed(
+        result = await code_search(
             query="test",
             path=str(tmp_path),
+            since="HEAD~10",
         )
 
         assert is_error_result(result)
@@ -380,10 +371,8 @@ def second_function():
     @requires_full_stack
     async def test_search_changed_no_changes(self, git_repo_with_history):
         """Search changed with no matching files."""
-        from mcp_codesearch.server import search_changed
-
         # Search for something that doesn't exist in changed files
-        result = await search_changed(
+        result = await code_search(
             query="nonexistent_query_xyz",
             path=str(git_repo_with_history),
             since="HEAD~1",
@@ -396,7 +385,6 @@ def second_function():
 @requires_full_stack
 class TestVocabularyGrowth:
     """Tests for vocabulary growth and reindexing triggers."""
-
     async def test_vocabulary_extends_with_new_content(self, tmp_path):
         """Vocabulary grows when new terms are indexed."""
         src = tmp_path / "src"
@@ -419,19 +407,18 @@ def xylophone_kaleidoscope_function():
 ''')
 
         # Reindex - should extend vocabulary
-        result = await force_reindex(path=str(tmp_path))
+        result = await index_codebase(force=True, path=str(tmp_path))
 
         # Should complete successfully
         assert "Indexed" in result or "Re-indexed" in result
 
         # Cleanup
-        await delete_collection(path=str(tmp_path))
+        await manage_collections(action="delete", path=str(tmp_path))
 
 
 @requires_full_stack
 class TestBatchProcessing:
     """Tests for batch processing of large codebases."""
-
     async def test_large_codebase_indexing(self, tmp_path):
         """Index a codebase with many files."""
         src = tmp_path / "src"
@@ -466,4 +453,4 @@ class Class{i}:
         assert "25" in status or "Indexed" in status
 
         # Cleanup
-        await delete_collection(path=str(tmp_path))
+        await manage_collections(action="delete", path=str(tmp_path))

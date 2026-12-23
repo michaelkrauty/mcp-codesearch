@@ -1,13 +1,27 @@
 """Tests for server module helper functions and logic."""
 
-import time
+import asyncio
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
-from mcp_codesearch.helpers import validate_git_since
+import mcp_codesearch.server as server_module
+from mcp_codesearch.helpers import format_index_message, validate_git_since
+from mcp_codesearch.server import (
+    _sync_cleanup,
+    cleanup_resources,
+    code_search,
+    get_embedder,
+    get_global_vocab,
+    get_indexing_service,
+    get_search_service,
+    get_storage,
+    index_status,
+    main,
+)
 from mcp_codesearch.services import IndexingStats
 from mcp_codesearch.storage.qdrant import configured_identity
+from mcp_codesearch.tools import collections, indexing, search
 
 
 @pytest.fixture(autouse=True)
@@ -38,7 +52,6 @@ def error_contains(result, text: str) -> bool:
 
 class TestIndexingStats:
     """Tests for IndexingStats dataclass (now in services module)."""
-
     def test_default_values(self):
         """IndexingStats has correct defaults."""
         stats = IndexingStats(
@@ -94,13 +107,9 @@ class TestIndexingStats:
 
 class TestResourceManagement:
     """Tests for resource management functions."""
-
     @pytest.mark.asyncio
     async def test_get_storage_singleton(self):
         """get_storage returns same instance (AsyncSingleton pattern)."""
-        import mcp_codesearch.server as server_module
-        from mcp_codesearch.server import get_storage
-
         # Reset singleton for clean test
         server_module._storage.reset()
 
@@ -114,9 +123,6 @@ class TestResourceManagement:
     @pytest.mark.asyncio
     async def test_get_embedder_singleton(self):
         """get_embedder returns same instance (AsyncSingleton pattern)."""
-        import mcp_codesearch.server as server_module
-        from mcp_codesearch.server import get_embedder
-
         # Reset singleton for clean test
         server_module._embedder.reset()
 
@@ -130,9 +136,6 @@ class TestResourceManagement:
     @pytest.mark.asyncio
     async def test_get_global_vocab_singleton(self):
         """get_global_vocab returns same GlobalVocabulary instance (AsyncSingleton pattern)."""
-        import mcp_codesearch.server as server_module
-        from mcp_codesearch.server import get_global_vocab
-
         # Reset singleton for clean test
         server_module._global_vocab.reset()
 
@@ -146,9 +149,6 @@ class TestResourceManagement:
     @pytest.mark.asyncio
     async def test_get_indexing_service_singleton(self):
         """get_indexing_service returns same instance."""
-        import mcp_codesearch.server as server_module
-        from mcp_codesearch.server import get_indexing_service
-
         # Reset all singletons for clean test
         server_module._indexing_service.reset()
         server_module._storage.reset()
@@ -168,9 +168,6 @@ class TestResourceManagement:
     @pytest.mark.asyncio
     async def test_get_search_service_singleton(self):
         """get_search_service returns same instance."""
-        import mcp_codesearch.server as server_module
-        from mcp_codesearch.server import get_search_service
-
         # Reset all singletons for clean test
         server_module._search_service.reset()
         server_module._storage.reset()
@@ -190,13 +187,9 @@ class TestResourceManagement:
 
 class TestCleanupResources:
     """Tests for async resource cleanup using AsyncSingleton pattern."""
-
     @pytest.mark.asyncio
     async def test_cleanup_resets_singletons(self):
         """cleanup_resources resets all singleton instances."""
-        import mcp_codesearch.server as server_module
-        from mcp_codesearch.server import cleanup_resources, get_storage
-
         # First, ensure storage is initialized
         await get_storage()
         assert server_module._storage.is_initialized
@@ -212,9 +205,6 @@ class TestCleanupResources:
     @pytest.mark.asyncio
     async def test_cleanup_with_uninitialized_singletons(self):
         """cleanup_resources handles uninitialized singletons gracefully."""
-        import mcp_codesearch.server as server_module
-        from mcp_codesearch.server import cleanup_resources
-
         # Reset all singletons first
         server_module._storage.reset()
         server_module._embedder.reset()
@@ -232,9 +222,6 @@ class TestCleanupResources:
     @pytest.mark.asyncio
     async def test_cleanup_clears_search_service_cache(self):
         """cleanup_resources clears the search service cache."""
-        import mcp_codesearch.server as server_module
-        from mcp_codesearch.server import cleanup_resources, get_search_service
-
         # Initialize search service and add to cache
         search_svc = await get_search_service()
         search_svc._cache.set("test_key|hash123", "test_result")
@@ -249,14 +236,10 @@ class TestCleanupResources:
 
 class TestSyncCleanup:
     """Tests for synchronous cleanup wrapper with AsyncSingleton pattern."""
-
     @pytest.mark.asyncio
     async def test_sync_cleanup_creates_task_when_loop_running(self):
         """_sync_cleanup creates task when event loop is running."""
-        import asyncio
 
-        import mcp_codesearch.server as server_module
-        from mcp_codesearch.server import _sync_cleanup, get_storage
 
         # Initialize storage so cleanup has something to do
         await get_storage()
@@ -290,10 +273,7 @@ class TestSyncCleanup:
         Note: sync_cleanup_wrapper uses asyncio.run() directly instead of
         get_event_loop().run_until_complete() for simplicity and consistency.
         """
-        import asyncio
 
-        import mcp_codesearch.server as server_module
-        from mcp_codesearch.server import _sync_cleanup, get_storage
 
         # Initialize storage so cleanup has something to do
         await get_storage()
@@ -322,10 +302,7 @@ class TestSyncCleanup:
     @pytest.mark.asyncio
     async def test_sync_cleanup_handles_no_event_loop(self):
         """_sync_cleanup uses asyncio.run when no event loop exists."""
-        import asyncio
 
-        import mcp_codesearch.server as server_module
-        from mcp_codesearch.server import _sync_cleanup, get_storage
 
         # Initialize storage so cleanup has something to do
         await get_storage()
@@ -356,10 +333,7 @@ class TestSyncCleanup:
 
     def test_sync_cleanup_early_exit_when_nothing_to_cleanup(self):
         """_sync_cleanup returns early when there's nothing to clean up."""
-        import asyncio
 
-        import mcp_codesearch.server as server_module
-        from mcp_codesearch.server import _sync_cleanup
 
         # Ensure singletons are not initialized
         server_module._storage.reset()
@@ -377,20 +351,15 @@ class TestSyncCleanup:
 
 class TestInputValidation:
     """Tests for input validation in MCP tools."""
-
     @pytest.mark.asyncio
     async def test_code_search_empty_query(self):
         """Empty query returns error."""
-        from mcp_codesearch.server import code_search
-
         result = await code_search(query="", path=".")
         assert "Error: Query cannot be empty" in result
 
     @pytest.mark.asyncio
     async def test_code_search_whitespace_query(self):
         """Whitespace-only query returns error."""
-        from mcp_codesearch.server import code_search
-
         result = await code_search(query="   ", path=".")
         assert "Error: Query cannot be empty" in result
 
@@ -398,8 +367,6 @@ class TestInputValidation:
     @pytest.mark.parametrize("limit", [-1, 0])
     async def test_code_search_nonpositive_limit(self, monkeypatch, limit):
         """Nonpositive limits reach the search service as the default (10)."""
-        from mcp_codesearch.server import code_search
-
         monkeypatch.setattr(
             "mcp_codesearch.tools.search.auto_index", AsyncMock(return_value=(0, 0, None, None))
         )
@@ -416,8 +383,6 @@ class TestInputValidation:
     @pytest.mark.asyncio
     async def test_code_search_nonexistent_path(self, tmp_path):
         """Non-existent path returns error."""
-        from mcp_codesearch.server import code_search
-
         nonexistent = tmp_path / "does_not_exist"
         result = await code_search(query="test", path=str(nonexistent))
         assert is_error_result(result)
@@ -426,8 +391,6 @@ class TestInputValidation:
     @pytest.mark.asyncio
     async def test_code_search_path_is_file(self, tmp_path):
         """Path that is a file returns error."""
-        from mcp_codesearch.server import code_search
-
         file_path = tmp_path / "file.txt"
         file_path.write_text("content")
         result = await code_search(query="test", path=str(file_path))
@@ -437,44 +400,45 @@ class TestInputValidation:
     @pytest.mark.asyncio
     async def test_search_multiple_empty_query(self):
         """Empty query returns error."""
-        from mcp_codesearch.server import search_multiple
-
-        result = await search_multiple(query="", paths=["."])
+        result = await code_search(query="", paths=["."])
         assert is_error_result(result)
         assert error_contains(result, "cannot be empty")
 
     @pytest.mark.asyncio
-    async def test_search_multiple_empty_paths(self):
-        """Empty paths returns error."""
-        from mcp_codesearch.server import search_multiple
-
-        result = await search_multiple(query="test", paths=[])
+    async def test_empty_paths_is_rejected(self, tmp_path):
+        result = await code_search(query="test", paths=[], path=str(tmp_path / "missing"))
         assert is_error_result(result)
-        assert error_contains(result, "cannot be empty")
+        assert error_contains(result, "paths cannot be empty")
+
+    @pytest.mark.asyncio
+    async def test_path_and_paths_conflict_is_rejected(self, tmp_path):
+        result = await code_search(query="test", path=str(tmp_path), paths=[str(tmp_path)])
+        assert is_error_result(result)
+        assert error_contains(result, "not both")
+
+    @pytest.mark.asyncio
+    async def test_global_ranking_requires_paths(self):
+        result = await code_search(query="test", global_ranking=True)
+        assert is_error_result(result)
+        assert error_contains(result, "global_ranking requires paths")
 
     @pytest.mark.asyncio
     async def test_search_multiple_negative_limit(self):
         """Negative limit is clamped to default (10), not rejected."""
-        from mcp_codesearch.server import search_multiple
-
-        result = await search_multiple(query="test", paths=["."], limit=-5)
+        result = await code_search(query="test", paths=["."], limit=-5)
         # Should not error - clamped to default
         assert "Error: limit must be a positive integer" not in result
 
     @pytest.mark.asyncio
     async def test_search_multiple_invalid_paths(self, tmp_path):
         """Invalid paths in list returns error."""
-        from mcp_codesearch.server import search_multiple
-
-        result = await search_multiple(query="test", paths=[str(tmp_path / "nonexistent")])
+        result = await code_search(query="test", paths=[str(tmp_path / "nonexistent")])
         assert is_error_result(result)
         assert error_contains(result, "invalid") or error_contains(result, "does not exist")
 
     @pytest.mark.asyncio
     async def test_index_status_nonexistent_path(self, tmp_path):
         """Non-existent path returns error."""
-        from mcp_codesearch.server import index_status
-
         result = await index_status(path=str(tmp_path / "nonexistent"))
         assert is_error_result(result)
         assert error_contains(result, "does not exist")
@@ -482,8 +446,6 @@ class TestInputValidation:
     @pytest.mark.asyncio
     async def test_index_status_path_is_file(self, tmp_path):
         """Path that is a file returns error."""
-        from mcp_codesearch.server import index_status
-
         file_path = tmp_path / "file.txt"
         file_path.write_text("content")
         result = await index_status(path=str(file_path))
@@ -493,18 +455,94 @@ class TestInputValidation:
     @pytest.mark.asyncio
     async def test_search_multiple_path_is_file(self, tmp_path):
         """Path that is a file returns error."""
-        from mcp_codesearch.server import search_multiple
-
         file_path = tmp_path / "file.txt"
         file_path.write_text("content")
-        result = await search_multiple(query="test", paths=[str(file_path)])
+        result = await code_search(query="test", paths=[str(file_path)])
         assert is_error_result(result)
         assert error_contains(result, "not a directory")
 
 
+@pytest.mark.parametrize(
+    "extra",
+    [
+        {"paths": ["repo"]},
+        {"global_ranking": True},
+        {"mode": "chunk"},
+        {"language": "python"},
+        {"path_prefix": "src"},
+        {"exclude_paths": ["tests"]},
+    ],
+)
+async def test_changed_search_rejects_incompatible_options(monkeypatch, extra):
+    run = AsyncMock()
+    monkeypatch.setattr(search.ops, "run_search_changed", run)
+    assert (await code_search("test", since="main", **extra)).startswith("Error: since")
+    run.assert_not_awaited()
+
+
+@pytest.mark.parametrize("force", [False, True])
+async def test_index_codebase_indexes_incrementally_or_forces(monkeypatch, tmp_path, force):
+    from mcp_codesearch.ops.models import IndexOpResult  # noqa: PLC0415
+
+    run = AsyncMock(return_value=IndexOpResult(str(tmp_path), force, 0, 0, None))
+    monkeypatch.setattr(indexing.ops, "run_index", run)
+    assert str(tmp_path) in await indexing.index_codebase(str(tmp_path), force=force)
+    assert run.await_args.args == (str(tmp_path),)
+    assert run.await_args.kwargs["force"] is force
+
+
+@pytest.mark.parametrize("apply", [False, True])
+async def test_index_codebase_audits_unless_apply(monkeypatch, apply):
+    from mcp_codesearch.services.indexing_service import VocabularyRepairStats  # noqa: PLC0415
+
+    run = AsyncMock(return_value=VocabularyRepairStats())
+    monkeypatch.setattr(indexing.ops, "run_repair_vocabulary", run)
+    out = await indexing.index_codebase(repair_vocab=True, apply=apply, full=True)
+    assert ("repair complete" if apply else "audit complete") in out
+    assert run.await_args.kwargs["repair"] is apply and run.await_args.kwargs["full"] is True
+
+
+@pytest.mark.parametrize(
+    "modes",
+    [{"force": True, "dry_run": True}, {"dry_run": True, "repair_vocab": True},
+     {"force": True, "repair_vocab": True}],
+)
+async def test_index_codebase_rejects_conflicting_modes(modes):
+    assert "mutually exclusive" in await indexing.index_codebase(**modes)
+
+
+@pytest.mark.parametrize("dry_run", [True, False])
+async def test_manage_collections_cleanup_previews_unless_disabled(monkeypatch, dry_run):
+    from mcp_codesearch.ops.models import CleanupOrphansResult  # noqa: PLC0415
+
+    report = CleanupOrphansResult(total=1, dry_run=dry_run, orphans=["orphan"])
+    if not dry_run:
+        report.deleted.append("orphan")
+    run = AsyncMock(return_value=report)
+    monkeypatch.setattr(collections.ops, "run_cleanup_orphans", run)
+    opts = {} if dry_run else {"dry_run": False}
+    out = await collections.manage_collections(action="cleanup", **opts)
+    assert out.startswith("Dry run" if dry_run else "Cleaned up")
+    assert run.await_args.kwargs["dry_run"] is dry_run
+
+
+@pytest.mark.parametrize(
+    ("options", "error"),
+    [
+        ({"action": "delete"}, "Must provide either"),
+        ({"action": "delete", "path": "repo", "collection_id": "id"}, "not both"),
+        ({"action": "retire"}, "requires a fingerprint"),
+        ({"action": "list", "path": "repo"}, "only for the delete action"),
+        ({"action": "cleanup", "fingerprint": "id"}, "only for the retire action"),
+    ],
+)
+async def test_manage_collections_rejects_invalid_action_arguments(options, error):
+    out = await collections.manage_collections(**options)
+    assert out.startswith("Error:") and error in out
+
+
 class TestValidateGitSince:
     """Tests for git 'since' parameter validation."""
-
     # Valid inputs that don't need transformation (return empty string)
     @pytest.mark.parametrize(
         "since",
@@ -611,36 +649,29 @@ class TestValidateGitSince:
 
 class TestMainFunction:
     """Tests for main() function."""
-
     def test_main_exists_and_callable(self):
         """main() function exists and is callable."""
-        from mcp_codesearch.server import main
-
         assert callable(main)
 
     def test_main_with_mock_mcp_run(self):
         """main() calls mcp.run()."""
-        from mcp_codesearch import server
-
         with (
-            patch.object(server, "mcp") as mock_mcp,
+            patch.object(server_module, "mcp") as mock_mcp,
             patch("mcp_codesearch.server.verify_tools_registered"),
         ):
             mock_mcp.run = MagicMock()
-            server.main()
+            server_module.main()
             mock_mcp.run.assert_called_once_with(transport="stdio")
 
 
 class TestFormatIndexMessage:
     """Tests for format_index_message helper function."""
-
     def test_format_index_message_deletion_only(self):
         """Regression test: format_index_message shows output for deletion-only changes.
 
         This tests the fix for the bug where deleted files weren't reflected in
         the index message because it only checked files_indexed > 0.
         """
-        from mcp_codesearch.helpers import format_index_message
 
         stats = IndexingStats(
             files_indexed=0,
@@ -662,8 +693,6 @@ class TestFormatIndexMessage:
 
     def test_format_index_message_no_changes(self):
         """format_index_message returns empty when no changes occurred."""
-        from mcp_codesearch.helpers import format_index_message
-
         stats = IndexingStats(
             files_indexed=0,
             chunks_indexed=0,
@@ -683,8 +712,6 @@ class TestFormatIndexMessage:
 
     def test_format_index_message_mixed_changes(self):
         """format_index_message shows all change types."""
-        from mcp_codesearch.helpers import format_index_message
-
         stats = IndexingStats(
             files_indexed=3,
             chunks_indexed=15,

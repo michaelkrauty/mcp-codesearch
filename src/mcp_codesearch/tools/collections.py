@@ -1,15 +1,8 @@
-"""Collection management operations.
-
-Tools:
-- list_collections: List all indexed codebases
-- delete_collection: Delete index for a codebase
-- cleanup_orphans: Find and delete orphaned collections
-- retire_embedding_generation: Remove a retained embedding generation
-
-Thin MCP wrappers over :mod:`mcp_codesearch.ops.collections`; output text is unchanged.
-"""
+"""MCP adapter for collection management."""
 
 from __future__ import annotations
+
+from typing import Literal
 
 from mcp_codesearch.app import mcp
 from mcp_codesearch.ops import collections as ops
@@ -40,89 +33,51 @@ def _deps() -> Deps:
 
 @mcp.tool()
 @tool_error_handler
-async def list_collections() -> str:
-    """
-    List all indexed codebases.
-
-    Returns:
-        List of collection names and their codebase paths
-    """
-    result = await ops.run_list_collections(deps=_deps())
-    return format_collections(result, "cleanup_orphans()")
-
-
-@mcp.tool()
-@tool_error_handler
-async def delete_collection(
-    path: str = "", collection_id: str = ""
+async def manage_collections(
+    action: Literal["list", "delete", "cleanup", "retire"] = "list",
+    path: str = "",
+    collection_id: str = "",
+    fingerprint: str = "",
+    dry_run: bool = True,
 ) -> str:
-    """
-    Delete index for a codebase.
+    """List indexes, delete one by path or collection_id, or clean up orphans.
 
-    Args:
-        path: Root path of codebase to remove from index
-        collection_id: Direct collection ID ("csg_<fingerprint>_<hash>") for orphan cleanup
-
-    Returns:
-        Confirmation message
-
-    Note:
-        Use collection_id to delete orphaned collections that show as "unknown" in list_collections.
-        Either path or collection_id must be provided, but not both.
+    Retire an inactive generation by fingerprint. Cleanup and retire preview
+    by default; use dry_run=False to apply. Delete acts immediately.
     """
     try:
-        result = await ops.run_delete_collection(path, collection_id, deps=_deps())
+        if action != "delete" and (path or collection_id):
+            raise OpError(
+                "Error: path and collection_id are only for the delete action.", "validation"
+            )
+        if action != "retire" and fingerprint:
+            raise OpError("Error: fingerprint is only for the retire action.", "validation")
+        if action == "list":
+            result = await ops.run_list_collections(deps=_deps())
+            return format_collections(result, 'manage_collections(action="cleanup")')
+        if action == "delete":
+            return await _delete(path, collection_id)
+        if action == "cleanup":
+            cleanup = await ops.run_cleanup_orphans(dry_run=dry_run, deps=_deps())
+            return format_cleanup(cleanup, "Run again with dry_run=False to delete.")
+        if action == "retire":
+            if not fingerprint:
+                raise OpError("Error: retire requires a fingerprint.", "validation")
+            plan = await ops.run_retire_embedding_generation(
+                fingerprint, dry_run=dry_run, deps=_deps()
+            )
+            return format_retire(
+                plan, fingerprint, dry_run, "Run again with dry_run=False to delete."
+            )
+        return f"Error: unknown collection action {action!r}."
     except OpError as e:
         return e.for_mcp()
+
+
+async def _delete(path: str, collection_id: str) -> str:
+    result = await ops.run_delete_collection(path, collection_id, deps=_deps())
     if result.by_id:
         verdict = "Deleted collection" if result.deleted else "Collection not found"
     else:
         verdict = "Deleted index for" if result.deleted else "No index found for"
     return f"{verdict}: {result.target}"
-
-
-@mcp.tool()
-@tool_error_handler
-async def cleanup_orphans() -> str:
-    """
-    Find and delete orphaned collections whose codebase directory is gone.
-
-    A collection is deleted only when its codebase path is known and confirmed
-    absent on disk. Collections whose path cannot be determined (no stored or
-    inferable path, or a backend error reading it) or whose path is currently
-    inaccessible (for example on an unmounted removable or network volume) are
-    kept and reported as skipped, never deleted, so a temporarily unavailable
-    codebase is not mistaken for a deleted one. Run this while any removable or
-    network volumes holding indexed codebases are mounted.
-
-    Returns:
-        Summary of cleaned up, skipped, and remaining collections
-    """
-    return format_cleanup(await ops.run_cleanup_orphans(deps=_deps()))
-
-
-@mcp.tool()
-@tool_error_handler
-async def retire_embedding_generation(fingerprint: str, dry_run: bool = True) -> str:
-    """
-    Remove all data of an embedding generation that is no longer used.
-
-    Deletes its collections, sparse vocabulary, and journal entries. The active
-    generation is refused, and if any collection or lock in the generation is
-    in use, nothing is deleted so collections and vocabulary stay consistent.
-    Stop servers still configured for the generation first.
-
-    Args:
-        fingerprint: 64-character identity from a "csg_<fingerprint>_<hash>" collection name
-        dry_run: Only report what would be removed (default)
-
-    Returns:
-        Summary of what was, or would be, removed
-    """
-    try:
-        result = await ops.run_retire_embedding_generation(
-            fingerprint, dry_run=dry_run, deps=_deps()
-        )
-    except OpError as e:
-        return e.for_mcp()
-    return format_retire(result, fingerprint, dry_run, "Run again with dry_run=False to delete.")

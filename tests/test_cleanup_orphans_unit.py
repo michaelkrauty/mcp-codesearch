@@ -10,7 +10,7 @@ from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock
 
 import mcp_codesearch.tools.collections as collections_mod
-from mcp_codesearch.tools.collections import cleanup_orphans
+from mcp_codesearch.tools.collections import manage_collections
 
 GONE = "/nonexistent/definitely-gone-xyz"
 
@@ -42,7 +42,7 @@ async def test_transient_path_read_error_skips_and_continues(monkeypatch):
         monkeypatch, names=["codesearch_err", "codesearch_orphan"],
         get_metadata=AsyncMock(side_effect=get_metadata),
     )
-    result = await cleanup_orphans()
+    result = await manage_collections(action="cleanup", dry_run=False)
     # The genuine orphan is still deleted (run continued past the error)...
     svc.delete_by_collection_id.assert_awaited_once_with("codesearch_orphan")
     # ...and the erroring collection was skipped, not deleted.
@@ -56,7 +56,7 @@ async def test_undeterminable_path_is_skipped_not_deleted(monkeypatch):
         get_metadata=AsyncMock(return_value=None),
         infer=AsyncMock(return_value=None),
     )
-    result = await cleanup_orphans()
+    result = await manage_collections(action="cleanup", dry_run=False)
     svc.delete_by_collection_id.assert_not_awaited()
     assert "skip" in result.lower()
 
@@ -80,7 +80,7 @@ async def test_inaccessible_path_skips_and_continues(monkeypatch):
         monkeypatch, names=["codesearch_mount", "codesearch_orphan"],
         get_metadata=AsyncMock(side_effect=get_metadata),
     )
-    result = await cleanup_orphans()
+    result = await manage_collections(action="cleanup", dry_run=False)
     # genuine orphan still deleted; inaccessible-mount collection skipped
     svc.delete_by_collection_id.assert_awaited_once_with("codesearch_orphan")
     assert "skip" in result.lower()
@@ -93,7 +93,7 @@ async def test_confirmed_absent_path_is_deleted(monkeypatch):
         monkeypatch, names=["codesearch_orphan"],
         get_metadata=AsyncMock(return_value={"codebase_path": GONE}),
     )
-    await cleanup_orphans()
+    await manage_collections(action="cleanup", dry_run=False)
     svc.delete_by_collection_id.assert_awaited_once_with("codesearch_orphan")
 
 
@@ -103,5 +103,5 @@ async def test_valid_path_is_kept(monkeypatch, tmp_path):
         monkeypatch, names=["codesearch_valid"],
         get_metadata=AsyncMock(return_value={"codebase_path": str(tmp_path)}),
     )
-    await cleanup_orphans()
+    await manage_collections(action="cleanup", dry_run=False)
     svc.delete_by_collection_id.assert_not_awaited()
