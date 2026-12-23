@@ -1,6 +1,6 @@
 """Semantic code search using Qdrant and OpenAI-compatible embeddings (CLI and MCP server)."""
 
-__version__ = "1.12.1"
+__version__ = "1.12.2"
 
 
 def main() -> None:
