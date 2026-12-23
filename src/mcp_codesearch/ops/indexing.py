@@ -42,7 +42,7 @@ async def ensure_index(path: str, deps: Deps = DEFAULT_DEPS) -> IndexInfo:
             raise OpError(error, "index", mcp_message=error)
         return IndexInfo(files, chunks, stats)
 
-    rebuild = f"codesearch index --force {shlex.quote(path)}"
+    rebuild = f"codesearch index --force -p {shlex.quote(path)}"
     try:
         indexing = await deps.indexing_service()
         files, chunks, stats = await indexing.index(path)

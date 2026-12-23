@@ -16,6 +16,7 @@ import pytest
 from vector_core import EmbeddingServiceError
 from vector_core.storage.qdrant import QdrantConnectionError
 
+from mcp_codesearch.cli import build_parser, route_argv
 from mcp_codesearch.ops import collections as ops_collections
 from mcp_codesearch.ops import indexing as ops_indexing
 from mcp_codesearch.ops import search as ops_search
@@ -124,7 +125,13 @@ async def test_ensure_index_maps_identity_mismatch_to_cli_hint(tmp_path):
     with pytest.raises(OpError) as exc:
         await ops_indexing.ensure_index(str(tmp_path), _deps(indexing=indexing))
     assert exc.value.code == "index"
-    assert f"codesearch index --force {tmp_path}" in exc.value.message
+    expected_cmd = f"codesearch index --force -p {tmp_path}"
+    assert expected_cmd in exc.value.message
+    # Ensure the recovery command parses cleanly through the CLI.
+    parsed = build_parser().parse_args(route_argv(["index", "--force", "-p", str(tmp_path)]))
+    assert parsed.command == "index"
+    assert parsed.force is True
+    assert parsed.path == str(tmp_path)
 
 
 async def test_ensure_index_maps_qdrant_outage_to_unavailable(tmp_path):
