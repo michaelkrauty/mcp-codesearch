@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import json
 from collections import Counter
 from contextlib import asynccontextmanager
 from dataclasses import replace
@@ -58,7 +57,7 @@ class MarkerEmbedder(EmbeddingClient):
     def marker_vector(text):
         return [1.0, 0.0, 0.0, 0.0] if MARKER in text else [0.0, 1.0, 0.0, 0.0]
 
-    async def embed_all(self, texts, *, role="document"):
+    async def embed_all(self, texts, *, role="document", retry_timeout=None):
         # Calling the production formatter validates the complete inputs. A
         # truncating formatter would also fail the equality assertion below.
         prepared = self._prepare_texts(texts, role=role)
@@ -270,13 +269,10 @@ async def test_user_facing_file_mode_rolls_up_tail_only_chunk_hits(query, offlin
     search = SearchService(
         service._storage, service._embedder, service._global_vocab, indexing_service=service
     )
-    response = await search.search(
-        SearchQuery(query=query, path=str(root), mode="file", output_format="json"), skip_cache=True
-    )
-    results = json.loads(response.formatted_output)
-    assert len(results) == 1
-    assert results[0]["path"] == "tail.py" and results[0]["type"] == "file"
-    assert response.raw_results[0].line_count is not None
+    response = await search.search(SearchQuery(query=query, path=str(root), mode="file"))
+    (result,) = response.results
+    assert result.path == "tail.py" and result.point_type == "file"
+    assert result.line_count is not None
 
 
 def test_storage_policy_identity_is_idempotent_and_does_not_change_core_cache_identity():

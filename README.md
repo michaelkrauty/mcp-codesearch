@@ -8,7 +8,7 @@ The MCP server supports stateless MCP `2026-07-28` requests and legacy MCP clien
 
 - **Python 3.12+**
 - **Linux or macOS** (uses POSIX file locking via vector-core; not compatible with Windows)
-- [Qdrant](https://qdrant.tech/) vector database (default: `localhost:6333`)
+- [Qdrant](https://qdrant.tech/) vector database 1.16 or later (default: `localhost:6333`)
 - An OpenAI-compatible embedding API (e.g., llama.cpp, Ollama, or any `/v1/embeddings` endpoint; default: `localhost:8080`)
 
 ## Installation
@@ -16,7 +16,7 @@ The MCP server supports stateless MCP `2026-07-28` requests and legacy MCP clien
 Requires [vector-core](https://github.com/michaelkrauty/vector-core).
 
 ```bash
-pip install git+https://github.com/michaelkrauty/vector-core.git@v1.14.0
+pip install git+https://github.com/michaelkrauty/vector-core.git@v2.0.0
 pip install git+https://github.com/michaelkrauty/mcp-codesearch.git
 ```
 
@@ -29,7 +29,7 @@ pip install -e vector-core/
 pip install -e mcp-codesearch/
 ```
 
-The opt-in `VECTOR_EMBEDDING_INPUT_ENCODING=token_ids` mode requires the `tokenizer` extra: install it with `pip install 'vector-core[tokenizer] @ git+https://github.com/michaelkrauty/vector-core.git@v1.14.0'` or `uv sync --extra tokenizer` in a checkout, and configure the matching local tokenizer. Text remains the default input encoding.
+The opt-in `VECTOR_EMBEDDING_INPUT_ENCODING=token_ids` mode requires the `tokenizer` extra: install it with `pip install 'vector-core[tokenizer] @ git+https://github.com/michaelkrauty/vector-core.git@v2.0.0'` or `uv sync --extra tokenizer` in a checkout, and configure the matching local tokenizer. Text remains the default input encoding.
 
 ## Quick Start
 
@@ -38,8 +38,9 @@ The opt-in `VECTOR_EMBEDDING_INPUT_ENCODING=token_ids` mode requires the `tokeni
 ```bash
 codesearch "retry with exponential backoff"      # search the current git repository
 codesearch auth middleware -n 5 -l python         # unquoted words form one query
+codesearch '"exact phrase"'                       # double quotes inside single ones for the shell
 codesearch "rate limit" -p repo_a -p repo_b --global
-codesearch search "error handling" --since main
+codesearch "error handling" --since main --prefix src
 codesearch similar -F snippet.py
 codesearch refs UserService
 codesearch status
@@ -47,12 +48,41 @@ codesearch index --force
 codesearch index --dry-run --show-files
 codesearch index --repair-vocab
 codesearch collections ls
+codesearch collections rm path/to/repo  # delete an index
 codesearch collections cleanup          # dry run; add --apply to delete
 ```
 
-A query that is not a command name runs a search (`codesearch -- status` searches for the word "status"). The first search indexes the codebase; later calls update the index incrementally. Without `-p`, commands use the enclosing git repository root, or the current directory outside a repository.
+A query that is not a command name runs a search (`codesearch -- status` searches for the word "status"). A lone word that is almost a command name, such as `statsu`, is reported as a mistake instead of being searched for. The first search indexes the codebase; later calls update the index incrementally.
 
-For scripts and agents, `--json` prints one JSON object on stdout, including when nothing matches, while index updates, hints, and warnings go to stderr (`-q` silences them) and also appear as JSON fields. `--files` prints matching file paths only. Global options (`--json`, `-q`, `-v`, `--no-color`) work before or after the command. Exit status is `0` on success (including no results), `1` on a runtime failure, `2` on invalid usage, and `130` when interrupted; on any failure stdout is empty and the details go to stderr. Collection cleanup, retirement, and vocabulary repair are read-only unless `--apply` is given. Use `codesearch <cmd> --help` for command options.
+`--files` prints matching file paths only. Global options (`--json`, `-q`, `-v`, `--no-color`) work before or after the command. Index updates, hints, and warnings go to stderr, unless `-q` silences them. Exit status is `0` on success (including no results and a closed pipe), `1` on a runtime failure, `2` on invalid usage, and `130` when interrupted. Collection cleanup, retirement, and vocabulary repair are read-only unless `--apply` is given. Use `codesearch <cmd> --help` for command options.
+
+### Which index is used
+
+Without a path, or with `.`, the CLI and the MCP tools use the root of the enclosing Git repository, or the current directory outside of one. A repository or an index of the home directory does not count for the directories below it.
+
+Any other path is taken as given. If it lies in a codebase that is already indexed, a search uses that index and returns only what is below the path, instead of indexing the same files again. This stops at the root of a Git repository, so a nested repository gets an index of its own, and it leaves out directories that the ignore rules of the codebase exclude. `codesearch index -p DIR` always makes `DIR` the root of an index.
+
+`--prefix` and `path_prefix` are relative to the path that is searched, or absolute, and cannot lead out of it.
+
+### JSON output
+
+For scripts and agents, `--json` prints one JSON object on stdout. Searches and lists, from the CLI and from MCP tools with `output_format="json"`, have the same form:
+
+```json
+{"results": [], "truncated": false, "notes": []}
+```
+
+`truncated` tells that more was found than the limit admits, and `notes` holds what otherwise goes to stderr, such as index updates or the reason for an empty result. Further fields describe the search, such as `path`, the directory that the paths of the results are relative to. A search over several codebases tells for each result the `source`, which is the path as given, and the `root` that its path is relative to. It lists codebases it could not search in `skipped`.
+
+An error is an object too, on stdout in the CLI and marked as an error in MCP:
+
+```json
+{"error": {"code": "invalid_input", "message": "path does not exist: /missing"}}
+```
+
+The codes are `invalid_input`, `not_found`, `conflict`, `index_error`, `git_error`, `embedding_service_error`, `qdrant_error` and `internal_error`. Missing, invalid and unknown arguments of an MCP tool are `invalid_input`, and so is text that the embedding service rejects, for example because it is too long.
+
+### Agent skill
 
 `codesearch skill` prints a usage guide for coding agents (the same file as [`skills/codesearch/SKILL.md`](skills/codesearch/SKILL.md)); `codesearch skill --path` prints where it is installed.
 
@@ -82,11 +112,11 @@ claude mcp add codesearch -- mcp-codesearch
 
 ## Features
 
-- **Hybrid Search**: Dense embeddings + sparse TF-IDF with RRF fusion
+- **Hybrid Search**: Dense embeddings + sparse BM25 with RRF fusion; keyword search alone, with a warning, while the embedding service is unavailable
 - **AST-Aware Chunking**: Tree-sitter extracts functions, classes, methods with context
 - **Complete Source Coverage**: Source gaps and oversized symbols are indexed as lossless spans, including single-line and Unicode source
 - **18 Languages with AST Support**: Python, JS/TS, Go, Rust, Java, C/C++, Ruby, PHP, Swift, Kotlin, Scala, C#, SQL, JSON, YAML, TOML (line-based fallback for Bash, HTML, CSS, and other file types)
-- **Query Syntax**: `function:name`, `class:name`, `file:pattern`, `path:prefix`, `-path:exclude`
+- **Query Syntax**: `function:name`, `class:name`, `file:pattern`, `path:part`, `-path:exclude`, `scope:function`
 - **Incremental Indexing**: Change detection via mtime+size before hashing
 - **Resumable Indexing**: Durable batch journal resumes interrupted builds without discarding completed work
 - **Persistent Embedding Reuse**: Exact-input cache avoids recomputation across clones and worktrees
@@ -99,12 +129,14 @@ claude mcp add codesearch -- mcp-codesearch
 
 | Tool | Description |
 |------|-------------|
-| `code_search` | Search with auto-indexing; use `paths` for multiple codebases or `since` for Git changes |
+| `code_search` | Search with auto-indexing; use `paths` for multiple codebases or `since` for Git changes, which combines with every filter |
 | `find_similar` | Find code similar to a snippet |
 | `find_references` | Find indexed uses of a symbol |
 | `index_codebase` | Index incrementally, rebuild with `force`, preview with `dry_run`, or audit and repair with `repair_vocab` |
 | `index_status` | Check file count, pending changes, and embedding identity |
-| `manage_collections` | List, delete, clean up, or retire collections; cleanup and retirement preview by default |
+| `manage_collections` | List, delete, clean up, or retire collections; only lists and previews unless `dry_run=False` |
+
+Annotations tell clients that the first three tools and `index_status` are read-only, and that `manage_collections` can delete.
 
 ## Query Syntax
 
@@ -120,9 +152,11 @@ code_search("fn:handleRequest")  # alias
 code_search("class:WebSocketClient")
 code_search("cls:WebSocketClient")  # alias
 
-# Path filtering
+# Path filtering: path: and -path: match any part of the directories, so path:src
+# also finds lib/mysrc/. Use path_prefix (--prefix) for a real path prefix.
 code_search("auth path:src/services")
 code_search("test -path:vendor -path:node_modules")
+code_search("auth", path_prefix="src/services")
 
 # Filename filtering (glob, case-insensitive, matches filename only)
 # Pushed into the retrieval layer when possible, so a match in the named
@@ -136,9 +170,11 @@ code_search("struct:Message")
 # Combined
 code_search("function:process_data path:src -path:test")
 
-# Exact phrase
+# Exact phrase: the whole query in double quotes
 code_search('"exact function name"')
 ```
+
+A query of one word also looks up what is defined under that name, and puts it first.
 
 ### Synonym Expansion
 
@@ -193,28 +229,23 @@ Embedding inputs are complete or rejected explicitly. Configure the deployment's
 
 ## Path Boosting
 
-Search results boosted/demoted by path:
-
-| Pattern | Adjustment |
-|---------|------------|
-| `src/` | +10% |
-| `lib/`, `core/` | +8% |
-| `test/`, `tests/` | -10% |
-| `vendor/` | -25% |
-| `generated/` | -30% |
+The path decides between hits of about the same relevance. Source directories (`src/`, `lib/`, `core/`, `app/`, `pkg/`) move a hit up by about one place, while tests, mocks, and vendored or generated code move it down by up to about four. Exact matches always come first.
 
 ## Git Integration
 
-`code_search(since=...)` and `codesearch search --since REV QUERY` search only files changed since a Git revision or time. The
-changed-file set is applied as a retrieval-layer filter, so results are ranked
-within the changed files rather than intersected against a bounded whole-codebase
-candidate pool (change sets over 500 files fall back to post-filtering).
+`code_search(since=...)` and `codesearch QUERY --since WHEN` search only files changed since a Git revision or time, including uncommitted changes and untracked files that are not ignored. They combine with the language, path, and mode filters.
+
 ```bash
-code_search("auth logic", since="HEAD~5")
-code_search("database", since="main")
-code_search("fix", since="abc123")
-code_search("config", since="3.days.ago")
+code_search("auth logic", since="HEAD~5")      # also HEAD^, a tag or a commit
+code_search("database", since="main")          # since HEAD diverged from main
+code_search("retry", since="@{u}")             # not pushed yet
+code_search("fix", since="2026-12-01")         # from the start of that day
+code_search("config", since="3.days.ago", path_prefix="src")
 ```
+
+The changed files are applied as a retrieval-layer filter, so results are ranked
+within them rather than intersected against a bounded whole-codebase
+candidate pool (change sets over 500 files fall back to post-filtering).
 
 ## Configuration
 
@@ -223,9 +254,11 @@ code_search("config", since="3.days.ago")
 | `VECTOR_QDRANT_URL` | `http://localhost:6333` | Qdrant server |
 | `VECTOR_EMBEDDING_URL` | `http://localhost:8080` | OpenAI-compatible embeddings API |
 | `VECTOR_EMBEDDING_MODEL` | *(required)* | Embedding model name (e.g., `nomic-embed-text`, `text-embedding-3-small`) |
-| `VECTOR_EMBEDDING_DIM` | *(required)* | Vector dimension (must match your model, e.g., `768`, `1536`) |
+| `VECTOR_EMBEDDING_DIM` | `0` | Vector dimension of your model (e.g., `768`, `1536`); `0` asks the API at startup |
 | `VECTOR_EMBEDDING_CACHE_NAMESPACE` | *(unset)* | Stable deployed model revision; setting it enables persistent exact-input embedding reuse |
 | `VECTOR_EMBEDDING_GLOBAL_CONCURRENCY` | `0` | Active embedding HTTP attempts across local MCP processes; `0` disables the global limit |
+| `VECTOR_EMBEDDING_QUERY_RETRY_TIMEOUT_SECONDS` | `5` | How long a search, including the index update before it, keeps retrying while the embedding service is unavailable |
+| `VECTOR_EMBEDDING_DOCUMENT_RETRY_TIMEOUT_SECONDS` | `600` | The same for `codesearch index` and `index_codebase`, which can outlast a restart of the service |
 
 > **Changing the embedding model.** Restart the MCP server after changing embedding configuration. The next search builds a separate index from source files, with its own sparse vocabulary; no forced rebuild is required. The embedding identity includes the model, deployment namespace, endpoint, verified vector dimension, and input preprocessing. Previous collections and vocabulary databases are retained, including legacy indexes whose provenance is unknown. `manage_collections()` shows retained generations, while status, repair, deletion, and orphan cleanup operate only on the configured identity. Returning to a previous configuration reuses that generation after reconciling source edits and deletions. Change `VECTOR_EMBEDDING_CACHE_NAMESPACE` whenever the same model name serves different weights or behavior.
 
@@ -267,12 +300,12 @@ Codesearch-specific settings (configured via environment variables with the `COD
 | `CODESEARCH_CHUNK_MIN_LINES` | `10` | Merge chunks smaller than this |
 | `CODESEARCH_CHUNK_MAX_LINES` | `500` | Max lines per fallback chunk |
 | `CODESEARCH_CHUNK_OVERLAP_LINES` | `25` | Overlap between fallback chunks |
+| `CODESEARCH_BM25_B` | `0.4` | How much keyword search discounts long chunks, from `0` (not at all) to `1`; replaces `VECTOR_BM25_B` here and applies to files indexed from then on |
 | `CODESEARCH_SEARCH_CACHE_MAX_SIZE` | `100` | Max cached search results |
 | `CODESEARCH_SEARCH_CACHE_TTL_SECONDS` | `300` | Search cache TTL (seconds) |
 | `CODESEARCH_SEARCH_CACHE_EVICTION_RATIO` | `0.2` | Fraction of cache to evict when full |
 | `CODESEARCH_UPSERT_BATCH_TIMEOUT` | `300` | Batch operation timeout (seconds) |
 | `CODESEARCH_UPSERT_CONCURRENCY` | `1` | Max concurrent upsert batches |
-| `CODESEARCH_DELETION_CONCURRENCY` | `50` | Concurrent Qdrant operations during incremental indexing |
 | `CODESEARCH_CONSISTENCY_NAMESPACE` | *(derived)* | Optional stable journal/lock identity when equivalent Qdrant URLs are used by different processes |
 
 ## Change Detection
@@ -283,6 +316,9 @@ Fast incremental updates:
 3. Re-index only changed chunks
 
 Avoids full re-embedding on every search.
+
+Files that cannot be read for the moment, such as those on a network share that is
+offline, stay in the index as they were, and a warning names them.
 
 Interrupted full indexes retain complete batches. The next search resumes files
 that are absent or were part of an ambiguous write rather than rebuilding the
@@ -302,6 +338,10 @@ index_codebase(repair_vocab=true, apply=true)
 index_codebase(repair_vocab=true, apply=true, full=true)
 ```
 
+If the vocabulary itself is gone, for example along with a deleted cache
+directory, an index cannot be repaired. Searching it then asks for a rebuild with
+`index_codebase(force=true)`.
+
 Qdrant's stored sparse indices are authoritative during reconstruction, so the
 repair preserves existing append-only token IDs and does not require dense
 re-embedding. Pending interrupted operations are recovered first. Collections
@@ -317,9 +357,9 @@ request to the permanent leader after the later strong-ordered recovery delete.
 
 File discovery honors gitignore-syntax exclude rules at **every** directory level:
 
-- **`.gitignore`** — nested `.gitignore` files are respected, matching git semantics (deeper files override shallower, `!` negations re-include).
-- **`.git/info/exclude`** — repo-local excludes that are not committed to git.
-- **`.codesearchignore`** — exclude paths from indexing *without* changing git's behavior. Same syntax as `.gitignore`; useful for vendored code, generated files, or large data you want tracked by git but kept out of the index.
+- **`.gitignore`**: nested `.gitignore` files are respected, matching git semantics (deeper files override shallower, `!` negations re-include).
+- **`.git/info/exclude`**: repo-local excludes that are not committed to git.
+- **`.codesearchignore`**: exclude paths from indexing *without* changing git's behavior. Same syntax as `.gitignore`; useful for vendored code, generated files, or large data you want tracked by git but kept out of the index.
 
 Ignored directories are pruned during traversal, so excluded subtrees cost nothing. The global `core.excludesFile` is intentionally not consulted, so indexing stays reproducible regardless of per-machine git configuration.
 

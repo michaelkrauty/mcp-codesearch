@@ -3,8 +3,10 @@
 import json
 import os
 import sys
+from contextlib import nullcontext
 from pathlib import Path
 
+import pytest
 from vector_core.utils.hashing import hash_content
 
 import mcp_codesearch.indexer.discovery as discovery_module
@@ -13,12 +15,11 @@ from mcp_codesearch.indexer.discovery import (
     FileInfo,
     FileMetadata,
     _detect_language,
-    _load_gitignore,
+    _load_ignore_spec,
     discover_files,
-    get_file_hash,
-    get_file_stat,
     read_specific_files,
     scan_file_metadata,
+    walk_reaches,
 )
 from mcp_codesearch.indexer.notebook import extract_notebook_source
 from mcp_codesearch.settings import settings
@@ -94,14 +95,14 @@ class TestExtensionToLanguage:
         assert EXTENSION_TO_LANGUAGE[".hpp"] == "cpp"
 
 
-class TestLoadGitignore:
-    """Tests for _load_gitignore function."""
+class TestLoadIgnoreSpec:
+    """Tests for _load_ignore_spec function."""
 
     def test_loads_patterns(self, tmp_path):
         """Loads gitignore patterns."""
         (tmp_path / ".gitignore").write_text("*.log\n__pycache__/\n")
 
-        spec = _load_gitignore(tmp_path)
+        spec = _load_ignore_spec(tmp_path / ".gitignore")
 
         assert spec is not None
         assert spec.match_file("debug.log")
@@ -109,7 +110,7 @@ class TestLoadGitignore:
 
     def test_no_gitignore(self, tmp_path):
         """Returns None when no .gitignore."""
-        spec = _load_gitignore(tmp_path)
+        spec = _load_ignore_spec(tmp_path / ".gitignore")
         assert spec is None
 
 
@@ -301,45 +302,6 @@ class TestDiscoverFiles:
         assert "link.py" not in rel_paths
 
 
-class TestGetFileHash:
-    """Tests for get_file_hash function."""
-
-    def test_returns_hash(self, tmp_path):
-        """Returns hash of file content."""
-        file_path = tmp_path / "test.py"
-        file_path.write_text("content")
-
-        result = get_file_hash(file_path)
-
-        assert result == hash_content("content")
-
-    def test_nonexistent_file(self, tmp_path):
-        """Returns None for nonexistent file."""
-        result = get_file_hash(tmp_path / "missing.py")
-        assert result is None
-
-
-class TestGetFileStat:
-    """Tests for get_file_stat function."""
-
-    def test_returns_mtime_size(self, tmp_path):
-        """Returns (mtime, size) tuple."""
-        file_path = tmp_path / "test.py"
-        file_path.write_text("content")
-
-        result = get_file_stat(file_path)
-
-        assert result is not None
-        mtime, size = result
-        assert mtime > 0
-        assert size == 7  # len("content")
-
-    def test_nonexistent_file(self, tmp_path):
-        """Returns None for nonexistent file."""
-        result = get_file_stat(tmp_path / "missing.py")
-        assert result is None
-
-
 class TestScanFileMetadata:
     """Tests for scan_file_metadata function."""
 
@@ -393,30 +355,6 @@ class TestDiscoverFilesEdgeCases:
         assert "main.py" in rel_paths
         assert "ignored.py" not in rel_paths
 
-    def test_stat_oserror_skip(self, tmp_path, monkeypatch):
-        """Files that raise OSError on stat are skipped (lines 174-175)."""
-
-        (tmp_path / "good.py").write_text("good content")
-        (tmp_path / "bad.py").write_text("bad content")
-
-        original_stat = Path.stat
-
-        def mock_stat(self, *args, **kwargs):
-            if self.name == "bad.py" and not kwargs:
-                raise OSError("Permission denied")
-            return original_stat(self, *args, **kwargs)
-
-        # Whether is_file() goes through Path.stat depends on the Python version.
-        monkeypatch.setattr(Path, "is_file", lambda self: os.path.isfile(self))
-
-        monkeypatch.setattr(Path, "stat", mock_stat)
-
-        results = list(discover_files(tmp_path))
-
-        rel_paths = [f.rel_path for f in results]
-        assert "good.py" in rel_paths
-        assert "bad.py" not in rel_paths
-
     def test_read_error_skip(self, tmp_path, monkeypatch):
         """Files that raise Exception on read are skipped (lines 180-181)."""
         (tmp_path / "good.py").write_text("good content")
@@ -436,10 +374,10 @@ class TestDiscoverFilesEdgeCases:
             # Unix uses os.fdopen - mock _safe_read_file directly
             original_safe_read = discovery_module._safe_read_file
 
-            def mock_safe_read(file_path):
+            def mock_safe_read(file_path, *args):
                 if file_path.name == "bad.py":
                     return None  # Simulate read failure
-                return original_safe_read(file_path)
+                return original_safe_read(file_path, *args)
 
             monkeypatch.setattr(discovery_module, "_safe_read_file", mock_safe_read)
 
@@ -503,29 +441,116 @@ class TestScanFileMetadataEdgeCases:
         assert "code.py" in rel_paths
         assert "data.txt" not in rel_paths
 
-    def test_stat_oserror_skip(self, tmp_path, monkeypatch):
-        """Files that raise OSError on stat are skipped (lines 281-283)."""
-
+    def test_file_that_vanishes_after_the_listing_is_no_error(self, tmp_path, monkeypatch):
         (tmp_path / "good.py").write_text("good content")
-        (tmp_path / "bad.py").write_text("bad content")
+        (tmp_path / "gone.py").write_text("gone content")
+        scandir = os.scandir
 
-        original_stat = Path.stat
+        def vanishing(path):
+            entries = list(scandir(path))
+            (tmp_path / "gone.py").unlink(missing_ok=True)
+            return nullcontext(entries)
 
-        def mock_stat(self, *args, **kwargs):
-            if self.name == "bad.py" and not kwargs:
-                raise OSError("Permission denied")
-            return original_stat(self, *args, **kwargs)
+        monkeypatch.setattr(discovery_module.os, "scandir", vanishing)
 
-        # Whether is_file() goes through Path.stat depends on the Python version.
-        monkeypatch.setattr(Path, "is_file", lambda self: os.path.isfile(self))
+        failed = []
+        found = [r[0] for r in scan_file_metadata(tmp_path, on_error=failed.append)]
+        assert (found, failed) == (["good.py"], [])
 
-        monkeypatch.setattr(Path, "stat", mock_stat)
+    @pytest.mark.skipif(sys.platform == "darwin", reason="file names are always UTF-8")
+    def test_name_that_is_not_utf8_is_skipped(self, tmp_path, caplog):
+        """Qdrant cannot store it, and one used to stop everything from being indexed."""
+        (tmp_path / "good.py").write_text("x = 1\n")
+        for name in (b"bad\xff.py", b"dir\xff/a.py"):
+            path = tmp_path / os.fsdecode(name)
+            path.parent.mkdir(exist_ok=True)
+            path.write_text("x = 1\n")
 
-        results = list(scan_file_metadata(tmp_path))
+        assert [r[0] for r in scan_file_metadata(tmp_path)] == ["good.py"]
+        assert caplog.text.count("not valid UTF-8") == 2
 
-        rel_paths = [r[0] for r in results]
-        assert "good.py" in rel_paths
-        assert "bad.py" not in rel_paths
+
+class TestWalk:
+    """The walk must find what ``os.walk`` did, in the same order, as the order of
+    files decides which are indexed first."""
+
+    @staticmethod
+    def _tree(root: Path) -> None:
+        for name in ("b/z.py", "b/a.py", "b/deep/er/x.py", "a/one.py", "top.py", "z/last.rs"):
+            path = root / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text("x = 1\n")
+        for name in ("node_modules/dep.py", ".hidden/h.py", "b/build/out.py", ".dot.py"):
+            path = root / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text("x = 1\n")
+        (root / "b" / "link.py").symlink_to(root / "top.py")
+        (root / "b" / "up").symlink_to(root)
+
+    def test_order_is_that_of_os_walk(self, tmp_path):
+        self._tree(tmp_path)
+        skipped = {"node_modules", ".hidden", "build", "up"}
+        expected = []
+        for directory, dirs, files in os.walk(tmp_path):
+            dirs[:] = [d for d in dirs if d not in skipped]
+            rel = Path(directory).relative_to(tmp_path)
+            expected += [str(rel / f) for f in files if f not in ("link.py", ".dot.py")]
+
+        assert len(expected) == 6
+        assert [r[0] for r in scan_file_metadata(tmp_path)] == expected
+        assert [f.rel_path for f in discover_files(tmp_path)] == expected
+
+    @pytest.mark.skipif(os.geteuid() == 0, reason="root bypasses directory permissions")
+    def test_unreadable_directory_is_skipped(self, tmp_path):
+        self._tree(tmp_path)
+        (tmp_path / "b").chmod(0)
+        failed = []
+        try:
+            found = {r[0] for r in scan_file_metadata(tmp_path, on_error=failed.append)}
+        finally:
+            (tmp_path / "b").chmod(0o700)
+        assert found == {"a/one.py", "top.py", "z/last.rs"}
+        assert failed == ["b/"]
+
+    def test_ignore_files_are_opened_only_where_there_are_any(self, tmp_path, monkeypatch):
+        self._tree(tmp_path)
+        (tmp_path / "b" / ".gitignore").write_text("z.py\n")
+        opened = []
+
+        def load(path):
+            opened.append(Path(path).relative_to(tmp_path).parent.as_posix())
+            return _load_ignore_spec(path)
+
+        monkeypatch.setattr(discovery_module, "_load_ignore_spec", load)
+        assert "b/z.py" not in {r[0] for r in scan_file_metadata(tmp_path)}
+        assert set(opened) == {".git/info", ".", "b"}
+
+    @pytest.mark.parametrize(
+        ("directory", "reached"),
+        [
+            ("src", True),
+            ("src/app/deep", True),
+            ("src/generated", False),  # .codesearchignore in src
+            ("src/generated/sub", False),
+            ("vendor", False),  # .gitignore in the root
+            ("vendor/kept", False),  # Git does not look into an ignored directory
+            ("private", False),  # .git/info/exclude
+            ("node_modules/pkg", False),
+            (".config/tool", False),
+        ],
+    )
+    def test_walk_reaches(self, directory, reached, tmp_path):
+        path = tmp_path / directory
+        path.mkdir(parents=True)
+        (path / "a.py").write_text("a = 1\n")
+        (tmp_path / "src").mkdir(exist_ok=True)
+        (tmp_path / "src" / ".codesearchignore").write_text("generated/\n")
+        (tmp_path / ".gitignore").write_text("vendor/\n!vendor/kept/\n")
+        (tmp_path / ".git" / "info").mkdir(parents=True)
+        (tmp_path / ".git" / "info" / "exclude").write_text("private\n")
+
+        assert walk_reaches(tmp_path, path) is reached
+        assert (f"{directory}/a.py" in {r[0] for r in scan_file_metadata(tmp_path)}) is reached
 
 
 class TestNestedGitignore:

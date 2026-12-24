@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from typing import ClassVar
 
-from pydantic import model_validator
+from pydantic import Field, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 from vector_core.settings import VectorCoreSettingsMixin
 
@@ -64,8 +64,12 @@ class CodeSearchSettings(VectorCoreSettingsMixin, BaseSettings):
     # Qdrant tuning
     upsert_concurrency: int = 1  # Max concurrent upsert batches (1 for stability)
     upsert_batch_timeout: float = 300.0  # Timeout for batch upsert operations (5 minutes)
-    deletion_concurrency: int = 50  # Max concurrent deletion operations during incremental indexing
     consistency_namespace: str | None = None  # Override cross-process journal/lock identity
+
+    # Length discount of keyword (BM25) document weights, from 0 (none) to 1. It is
+    # below vector-core's 0.75 because constants are defined in long blocks, which a
+    # strong discount ranks behind the short functions that only use them.
+    bm25_b: float = Field(default=0.4, ge=0, le=1)
 
     # Search result cache settings
     search_cache_max_size: int = 100  # Maximum cached search results
@@ -91,40 +95,42 @@ class CodeSearchSettings(VectorCoreSettingsMixin, BaseSettings):
 settings = CodeSearchSettings()
 
 
-# Path-based score adjustments (additive, not multiplicative)
-# Positive values boost, negative values demote
-# Total adjustment is capped at PATH_BOOST_MAX to prevent score inversion
+# Path preferences, added to scores after the best semantic hit is scaled to 1.
+# Neighboring hits that both searches found are about 0.016 apart there, as RRF counts
+# ranks from 60, so 0.02 is worth little more than one place. Exact matches are whole
+# points apart, and only reordered within their tier.
 PATH_BOOST_PATTERNS: dict[str, float] = {
-    # Boost source code (+)
-    "src/": 0.10,
-    "lib/": 0.08,
-    "core/": 0.08,
-    "app/": 0.05,
-    "pkg/": 0.05,
-    # Demote test/generated code (-)
-    "test/": -0.10,
-    "tests/": -0.10,
-    "__test__/": -0.15,
-    ".test.": -0.10,
-    ".spec.": -0.10,
-    "_test.": -0.10,
-    "test_": -0.08,
-    "mock/": -0.15,
-    "mocks/": -0.15,
-    "fixture": -0.18,
-    "fixtures/": -0.18,
-    # Demote vendored/generated (-)
-    "vendor/": -0.25,
-    "third_party/": -0.25,
-    "generated/": -0.30,
-    ".gen.": -0.25,
-    ".pb.": -0.20,  # Protocol buffers
-    "_pb2.": -0.20,
-    # Demote examples (slightly -)
-    "example/": -0.05,
-    "examples/": -0.05,
-    "sample/": -0.05,
+    # Source code
+    "src/": 0.02,
+    "lib/": 0.015,
+    "core/": 0.015,
+    "app/": 0.01,
+    "pkg/": 0.01,
+    # Tests, mocks and fixtures
+    "test/": -0.02,
+    "tests/": -0.02,
+    "__test__/": -0.03,
+    ".test.": -0.02,
+    ".spec.": -0.02,
+    "_test.": -0.02,
+    "test_": -0.015,
+    "mock/": -0.03,
+    "mocks/": -0.03,
+    "fixture": -0.035,
+    "fixtures/": -0.035,
+    # Vendored and generated code
+    "vendor/": -0.05,
+    "third_party/": -0.05,
+    "generated/": -0.06,
+    ".gen.": -0.05,
+    ".pb.": -0.04,  # Protocol buffers
+    "_pb2.": -0.04,
+    # Examples
+    "example/": -0.01,
+    "examples/": -0.01,
+    "sample/": -0.01,
 }
 
-# Maximum total adjustment from path boosting (prevents score inversion)
-PATH_BOOST_MAX: float = 0.30
+# Bound on the total in either direction. Where both searches agree on the order, the
+# best hit stays among the first ten even if it loses this much and all others gain it.
+PATH_BOOST_MAX: float = 0.06

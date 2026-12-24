@@ -57,7 +57,8 @@ def generate_python_file(lines: int = 100) -> str:
                     "for item in arg:\n            data.append(item)",
                     "return str(result)",
                     "self.validate(arg)",
-                    "try:\n            value = int(arg)\n        except ValueError:\n            value = 0",
+                    "try:\n            value = int(arg)\n"
+                    "        except ValueError:\n            value = 0",
                     "logger.info(f'Processing {arg}')",
                 ])
                 parts.append(indent + code_line)
@@ -148,7 +149,7 @@ class TestLargeCodebaseDiscovery:
 
     def test_discover_100_files(self, tmp_path: Path) -> None:
         """Discover 100 files without issues."""
-        stats = create_large_codebase(tmp_path, num_files=100, lines_per_file=100)
+        create_large_codebase(tmp_path, num_files=100, lines_per_file=100)
 
         start = time.time()
         files = list(discover_files(tmp_path))
@@ -160,7 +161,7 @@ class TestLargeCodebaseDiscovery:
 
     def test_discover_500_files(self, tmp_path: Path) -> None:
         """Discover 500 files without issues."""
-        stats = create_large_codebase(tmp_path, num_files=500, lines_per_file=100)
+        create_large_codebase(tmp_path, num_files=500, lines_per_file=100)
 
         start = time.time()
         files = list(discover_files(tmp_path))
@@ -186,7 +187,8 @@ class TestLargeCodebaseDiscovery:
 
         # Fast scan should be at least 2x faster (it doesn't read content)
         assert fast_time < full_time, "Fast scan should be faster"
-        print(f"\nFull: {full_time:.2f}s, Fast: {fast_time:.2f}s, Speedup: {full_time/fast_time:.1f}x")
+        speedup = full_time / fast_time
+        print(f"\nFull: {full_time:.2f}s, Fast: {fast_time:.2f}s, Speedup: {speedup:.1f}x")
 
 
 class TestLargeFileChunking:

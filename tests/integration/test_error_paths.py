@@ -13,24 +13,7 @@ from mcp_codesearch.server import (
 from mcp_codesearch.singletons import get_storage
 from mcp_codesearch.storage.qdrant import collection_name
 
-from .conftest import requires_full_stack, requires_qdrant
-
-
-def is_error_result(result) -> bool:
-    """Check if result is an error response (string or dict)."""
-    if isinstance(result, dict):
-        return "error_code" in result
-    return isinstance(result, str) and "error" in result.lower()
-
-
-def error_contains(result, text: str) -> bool:
-    """Check if error message contains text (handles string or dict)."""
-    text_lower = text.lower()
-    if isinstance(result, dict):
-        msg = result.get("message", "").lower()
-        code = result.get("error_code", "").lower()
-        return text_lower in msg or text_lower in code
-    return text_lower in str(result).lower()
+from .conftest import error_contains, is_error_result, requires_full_stack, requires_qdrant
 
 
 class TestFindSimilarErrorPaths:
@@ -112,6 +95,7 @@ class TestFindSimilarErrorPaths:
         # Should not error even if no matches
         assert not is_error_result(result) or error_contains(result, "no similar")
 
+    @requires_full_stack
     async def test_find_similar_exclude_self(self, temp_codebase):
         """Find similar excludes exact matches by default."""
         # First index
@@ -127,6 +111,7 @@ class TestFindSimilarErrorPaths:
         # Should handle gracefully
         assert isinstance(result, str)
 
+    @requires_full_stack
     async def test_find_similar_include_self(self, temp_codebase):
         """Find similar can include exact matches."""
         await code_search(query="test", path=str(temp_codebase))
@@ -212,6 +197,7 @@ class TestFindReferencesErrorPaths:
         )
         assert "No references" in result or "not found" in result.lower()
 
+    @requires_full_stack
     async def test_include_definition(self, temp_codebase):
         """Find references with include_definition=True."""
         await code_search(query="test", path=str(temp_codebase))
@@ -236,15 +222,17 @@ class TestDeleteCollectionEdgeCases:
         new_path.mkdir()
         (new_path / "test.py").write_text("print('hi')")
 
-        result = await manage_collections(action="delete", path=str(new_path))
-        assert "No index found" in result or "not found" in result.lower()
+        result = await manage_collections(action="delete", dry_run=False, path=str(new_path))
+        assert is_error_result(result)
+        assert error_contains(result, "no index found")
 
     async def test_delete_by_invalid_collection_id(self, tmp_path):
         """Invalid collection ID format returns error."""
         result = await manage_collections(
             action="delete",
+            dry_run=False,
             path="",  # Empty path
-            collection_id="invalid_format_not_codesearch"
+            collection_id="invalid_format_not_codesearch",
         )
         assert is_error_result(result)
         assert error_contains(result, "invalid") or error_contains(result, "format")
@@ -254,8 +242,11 @@ class TestDeleteCollectionEdgeCases:
         """Non-existent collection ID returns error."""
         # A well-formed ID of the current identity for a path never indexed
         never_indexed = collection_name(str((tmp_path / f"never_{uuid4().hex[:8]}").resolve()))
-        result = await manage_collections(action="delete", path="", collection_id=never_indexed)
-        assert "not found" in result.lower() or "Collection not found" in result
+        result = await manage_collections(
+            action="delete", dry_run=False, collection_id=never_indexed
+        )
+        assert is_error_result(result)
+        assert error_contains(result, "no index found")
 
     @requires_full_stack
     async def test_delete_by_collection_id_success(self, temp_codebase):
@@ -267,7 +258,7 @@ class TestDeleteCollectionEdgeCases:
         col_name = collection_name(str(Path(temp_codebase).resolve()))
 
         # Delete by collection ID
-        result = await manage_collections(action="delete", path="", collection_id=col_name)
+        result = await manage_collections(action="delete", dry_run=False, collection_id=col_name)
         assert "Deleted" in result
 
 
@@ -289,7 +280,7 @@ class TestCleanupOrphansEdgeCases:
             assert "No orphaned collections found" in result
             assert "1 collection(s) have valid paths" in result
         finally:
-            await manage_collections(action="delete", collection_id=indexed)
+            await manage_collections(action="delete", dry_run=False, collection_id=indexed)
 
     @requires_full_stack
     async def test_cleanup_finds_orphaned_collection(self, temp_codebase, tmp_path, cleanup_scope):
@@ -310,8 +301,8 @@ class TestCleanupOrphansEdgeCases:
             assert await list_collections_named(orphan) == []
             assert await list_collections_named(valid) == [valid]
         finally:
-            await manage_collections(action="delete", collection_id=orphan)
-            await manage_collections(action="delete", collection_id=valid)
+            await manage_collections(action="delete", dry_run=False, collection_id=orphan)
+            await manage_collections(action="delete", dry_run=False, collection_id=valid)
 
     async def test_cleanup_no_collections(self, cleanup_scope):
         """With nothing in scope, cleanup reports that and touches nothing."""
@@ -329,11 +320,11 @@ async def list_collections_named(name: str) -> list[str]:
 class TestCodeSearchErrorPaths:
     """Tests for code_search error handling."""
 
-    async def test_empty_query_returns_results(self, temp_codebase):
-        """Empty query still works (returns all files)."""
+    async def test_empty_query_returns_error(self, temp_codebase):
+        """An empty query is rejected."""
         result = await code_search(query="", path=str(temp_codebase), limit=5)
-        # Should not crash, may return results or message
-        assert isinstance(result, (str, dict))
+        assert is_error_result(result)
+        assert error_contains(result, "empty")
 
     async def test_invalid_path_returns_error(self, tmp_path):
         """Invalid path returns error message."""

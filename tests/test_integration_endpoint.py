@@ -26,7 +26,7 @@ async def test_fixture_probes_and_client_use_configured_endpoint(monkeypatch):
         assert not kwargs, "The fixture must not override the configured endpoint"
         return storage
 
-    monkeypatch.setitem(fixture.__globals__, "QdrantStorage", create_storage)
+    monkeypatch.setitem(fixture.__globals__, "PointStorage", create_storage)
     generator = fixture()
     assert await anext(generator) is storage
     await generator.aclose()

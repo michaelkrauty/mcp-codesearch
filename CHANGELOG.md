@@ -1,5 +1,58 @@
 # Changelog
 
+## [3.0.0] - 2026-12-23
+
+Existing indexes keep working, and nothing is embedded again. Keyword search benefits from the new tokens and weights in files as they change, or in all of them after `codesearch index --force`.
+
+### Breaking changes
+
+- Needs vector-core 2.0.0 and Qdrant 1.16 or later.
+- JSON output of every search and list has one form, `{"results", "truncated", "notes"}` with further fields, in the CLI and in the MCP tools. `notes` replaces `index_note`, `index_notes`, `language_hint`, `note` and `warning`. A search over several codebases names the `source` and the `root` of each result instead of nesting them in `sections`, and `collections ls` and `index --dry-run --show-files` list in `results` too.
+- With `--json`, errors are on stdout as `{"error": {"code", "message"}}`. Otherwise they start with `Error:` on stderr.
+- MCP tools mark a failure as an error and describe it with the same object, instead of returning text that starts with `Error:`. They no longer send results a second time as structured content.
+- MCP tools reject arguments they do not have. A misspelled `dry_run` used to be ignored, and the tool did what it should only have shown.
+- The path `.`, which is the default of the MCP tools, stands for the root of the enclosing Git repository, as leaving out `-p` already did in the CLI.
+- `manage_collections(action="delete")` previews unless `dry_run=False`, like the other actions. It used to delete whatever `dry_run` said.
+- `--prefix` and `path_prefix` are real path prefixes: `src` no longer finds `lib/mysrc/`. `path:src` in a query still does.
+- A lone word that is almost a command name, such as `statsu`, is an error, as a search for it could index the current directory. `codesearch -- statsu` searches for it.
+- `CODESEARCH_DELETION_CONCURRENCY` is gone. It had no effect.
+
+### Added
+
+- `--since` and `since` combine with the language, mode, prefix and exclusion filters, and accept `HEAD^`, `main~1`, `@{u}` and ISO dates.
+- Searching part of an indexed codebase, such as `-p repo/src`, uses its index instead of building another one. Nested repositories stay separate.
+- A query of one word puts what is defined under that name first.
+- Results say so when they are keyword matches only because the embedding service is unavailable.
+- `CODESEARCH_BM25_B` sets how much keyword search discounts long chunks. The default of 0.4 suits code better than vector-core's 0.75, which hides constants that are defined in long blocks.
+- `codesearch help`, `codesearch ls`, a positional path for `collections rm`, and `mcp-codesearch --version`.
+- MCP tools have annotations that tell which of them only read.
+
+### Changed
+
+- Path preferences, such as for source code over tests, only decide between hits of similar relevance. They used to outweigh the relevance of every hybrid search result.
+- Searches no longer scan the collection for the exact text of every query, which could take a tenth of a second. The scan is left for queries whose words the index does not know.
+- Listing the files of a codebase is about three to six times faster, and commands load only the backends they need, which speeds up the start of `index --dry-run` just as much.
+- A search waits seconds instead of minutes for an embedding service that is down. Only indexing commands outlast a restart of it.
+- Unavailable services are reported in the same way by every command.
+
+### Fixed
+
+- `--since` misses neither files whose names are not ASCII nor untracked files, and with a time, uncommitted changes count too.
+- JSON output of the MCP tools is valid also when there are notes or several codebases.
+- Markdown output leaves code as it is. Every line got a `> ` inside the code block, and code with a fence of its own ended the block early.
+- `codesearch foo -qn 5` no longer searches for `foo 5`.
+- A closed pipe, as with `| head`, ends the CLI quietly.
+- `mcp-codesearch --version` no longer starts the server, and its help no longer calls the embedding dimension required.
+- `index_codebase` no longer advises MCP clients to run a shell command.
+- Keyword matches found during an outage are not served from the cache after it.
+- An index whose vocabulary was deleted along with the cache directory asks to be rebuilt. It used to fail with a list of numbers, or to count wrong words. `--force` rebuilds it also if its first build was interrupted, and it no longer blocks other codebases.
+- Files that cannot be read for the moment stay in the index. A failure to read a directory used to delete everything below it.
+- A single ranking of several codebases no longer drops all but one of the segments that are on the same line.
+- Text that the embedding service rejects, for example because it is too long, is reported as invalid input, with exit status 2.
+- A file whose name is not valid UTF-8 is skipped with a warning. It used to stop the whole codebase from being indexed.
+- Escape sequences in indexed files cannot control the terminal.
+- Searching a small codebase no longer logs a warning about a result without a path.
+
 ## [2.0.0] - 2026-12-22
 
 ### Breaking changes

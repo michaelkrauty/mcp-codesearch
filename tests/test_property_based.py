@@ -10,7 +10,6 @@ from pathlib import Path
 import pytest
 from hypothesis import assume, given, settings
 from hypothesis import strategies as st
-
 from vector_core.utils.hashing import hash_content
 
 from mcp_codesearch.indexer.discovery import _detect_language

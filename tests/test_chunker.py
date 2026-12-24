@@ -363,19 +363,24 @@ class TestChunkFixedSize:
         assert chunks[0].start_line == 1
 
 
+def _chunk(content: str, start_line: int, end_line: int, name: str | None = None) -> Chunk:
+    """A block of code, or a function if it has a name."""
+    return Chunk(
+        content=content,
+        chunk_type="function" if name else "block",
+        name=name,
+        start_line=start_line,
+        end_line=end_line,
+        context=None,
+    )
+
+
 class TestMergeSmallChunks:
     """Tests for _merge_small_chunks function."""
 
     def test_single_chunk_unchanged(self):
         """Single chunk returns unchanged."""
-        chunk = Chunk(
-            content="content",
-            chunk_type="block",
-            name=None,
-            start_line=1,
-            end_line=5,
-            context=None,
-        )
+        chunk = _chunk("content", 1, 5)
         result = _merge_small_chunks([chunk])
 
         assert len(result) == 1
@@ -389,8 +394,8 @@ class TestMergeSmallChunks:
     def test_merge_adjacent_small_blocks(self):
         """Merges adjacent small block chunks."""
         chunks = [
-            Chunk(content="a", chunk_type="block", name=None, start_line=1, end_line=3, context=None),
-            Chunk(content="b", chunk_type="block", name=None, start_line=4, end_line=6, context=None),
+            _chunk("a", 1, 3),
+            _chunk("b", 4, 6),
         ]
         result = _merge_small_chunks(chunks, min_lines=10)
 
@@ -403,8 +408,8 @@ class TestMergeSmallChunks:
     def test_no_merge_non_block_chunks(self):
         """Does not merge non-block chunks (functions, classes)."""
         chunks = [
-            Chunk(content="def a():", chunk_type="function", name="a", start_line=1, end_line=3, context=None),
-            Chunk(content="def b():", chunk_type="function", name="b", start_line=4, end_line=6, context=None),
+            _chunk("def a():", 1, 3, name="a"),
+            _chunk("def b():", 4, 6, name="b"),
         ]
         result = _merge_small_chunks(chunks, min_lines=10)
 
@@ -414,8 +419,8 @@ class TestMergeSmallChunks:
     def test_no_merge_large_chunks(self):
         """Does not merge chunks larger than min_lines."""
         chunks = [
-            Chunk(content="a\n" * 15, chunk_type="block", name=None, start_line=1, end_line=15, context=None),
-            Chunk(content="b\n" * 15, chunk_type="block", name=None, start_line=16, end_line=30, context=None),
+            _chunk("a\n" * 15, 1, 15),
+            _chunk("b\n" * 15, 16, 30),
         ]
         result = _merge_small_chunks(chunks, min_lines=10)
 
@@ -425,8 +430,8 @@ class TestMergeSmallChunks:
     def test_no_merge_non_adjacent(self):
         """Does not merge non-adjacent chunks."""
         chunks = [
-            Chunk(content="a", chunk_type="block", name=None, start_line=1, end_line=3, context=None),
-            Chunk(content="b", chunk_type="block", name=None, start_line=10, end_line=12, context=None),
+            _chunk("a", 1, 3),
+            _chunk("b", 10, 12),
         ]
         result = _merge_small_chunks(chunks, min_lines=10)
 
@@ -436,9 +441,9 @@ class TestMergeSmallChunks:
     def test_merge_mixed_preserves_order(self):
         """Merging preserves chunk order."""
         chunks = [
-            Chunk(content="a", chunk_type="block", name=None, start_line=1, end_line=3, context=None),
-            Chunk(content="b", chunk_type="block", name=None, start_line=4, end_line=6, context=None),
-            Chunk(content="func", chunk_type="function", name="f", start_line=7, end_line=15, context=None),
+            _chunk("a", 1, 3),
+            _chunk("b", 4, 6),
+            _chunk("func", 7, 15, name="f"),
         ]
         result = _merge_small_chunks(chunks, min_lines=10)
 

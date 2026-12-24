@@ -13,8 +13,8 @@ import logging
 import re
 from collections.abc import AsyncIterator, Callable
 from dataclasses import replace
-from datetime import UTC, datetime
 from functools import lru_cache
+from itertools import batched
 from typing import Any, Literal
 
 from pydantic import BaseModel
@@ -27,6 +27,7 @@ from qdrant_client.models import (
     MatchText,
     MatchValue,
     PointStruct,
+    Record,
     TextIndexParams,
     TextIndexType,
     TokenizerType,
@@ -42,9 +43,7 @@ from vector_core.storage.hybrid import HybridSearcher
 from vector_core.storage.qdrant import (
     QdrantStorage as VectorCoreStorage,
 )
-from vector_core.storage.qdrant import (
-    generate_point_id,
-)
+from vector_core.storage.qdrant import generate_point_id, sparse_indices
 
 from mcp_codesearch.indexer.chunker import build_chunk_vocabulary_text
 from mcp_codesearch.settings import settings
@@ -64,8 +63,16 @@ def index_identity(identity: EmbeddingIdentity) -> EmbeddingIdentity:
     )
 
 
-# Prefix for all codesearch collections
-COLLECTION_PREFIX = "codesearch"
+# File and chunk points, the documents of the vocabulary; not the metadata point.
+_DOCUMENTS = FieldCondition(key="type", match=MatchAny(any=["file", "chunk"]))
+
+
+def _stored_indices(record: Record, collection: str) -> list[int]:
+    """The sparse vector indices of a document, without which it cannot be accounted for."""
+    indices = sparse_indices(record)
+    if indices is None:
+        raise RuntimeError(f"Point {record.id!r} in {collection} has no named sparse vector")
+    return indices
 
 
 async def _finish_qdrant_write(awaitable: Any) -> Any:
@@ -156,6 +163,21 @@ class EmbeddingDeploymentMismatchError(Exception):
         )
 
 
+class VocabularyMismatchError(Exception):
+    """Raised when an index refers to words the keyword vocabulary does not have.
+
+    Its database lies in the cache directory. If that was deleted, the word
+    numbers stored in Qdrant mean nothing any more, or later something else.
+    """
+
+    def __init__(self, collection: str) -> None:
+        self.collection = collection
+        super().__init__(
+            f"the keyword vocabulary of collection {collection!r} is missing or was replaced, "
+            "for example because the cache directory was deleted"
+        )
+
+
 def configured_identity() -> EmbeddingIdentity:
     """Describe a resolved configuration; unresolved dimensions must be probed first."""
     if not settings.embedding_dim:
@@ -185,34 +207,6 @@ def _cached_point_id(key: str) -> str:
     return generate_point_id(key)
 
 
-class FilePoint(BaseModel):
-    """File-level index point."""
-
-    path: str
-    abs_path: str
-    language: str
-    file_hash: str
-    summary: str
-    line_count: int
-    size_bytes: int
-    mtime: float = 0.0  # Modification time for fast change detection
-
-
-class ChunkPoint(BaseModel):
-    """Chunk-level index point."""
-
-    path: str
-    abs_path: str
-    language: str
-    file_hash: str
-    chunk_type: str  # function, class, method, block
-    name: str | None
-    start_line: int
-    end_line: int
-    content: str
-    context: str | None
-
-
 class SearchResult(BaseModel):
     """Search result with score and metadata."""
 
@@ -233,6 +227,47 @@ class SearchResult(BaseModel):
     end_byte: int | None = None
     # Degraded mode indicator (sparse-only fallback)
     degraded: bool = False
+
+    @property
+    def span(self) -> tuple[str, int | None, int | None, int | None, int | None]:
+        """What tells hits in one file apart. Several segments can share a line."""
+        return (self.point_type, self.start_line, self.end_line, self.start_byte, self.end_byte)
+
+
+_RESULT_FIELDS = {
+    "file": ("summary", "line_count"),
+    "chunk": (
+        "chunk_type",
+        "name",
+        "start_line",
+        "end_line",
+        "content",
+        "start_byte",
+        "end_byte",
+    ),
+}
+
+
+def _search_result(
+    payload: dict[str, Any] | None, score: float, *, degraded: bool = False
+) -> SearchResult | None:
+    """Build a hit from a stored payload, or None if that lacks its path."""
+    payload = payload or {}
+    path = payload.get("path")
+    if not path:
+        # In a small codebase, the point that holds the metadata is found as well.
+        if payload.get("type") != "__metadata__":
+            logger.warning(f"Skipping search result with missing path: score={score}")
+        return None
+    point_type = payload.get("type", "unknown")
+    return SearchResult(
+        path=path,
+        score=score,
+        point_type=point_type,
+        language=payload.get("language", ""),
+        degraded=degraded,
+        **{field: payload.get(field) for field in _RESULT_FIELDS.get(point_type, ())},
+    )
 
 
 class QdrantStorage:
@@ -381,100 +416,6 @@ class QdrantStorage:
     # Point Operations - Code-search-specific (domain payloads, string IDs)
     # =========================================================================
 
-    async def upsert_file(
-        self,
-        collection: str,
-        file: FilePoint,
-        dense_vector: list[float],
-        sparse_vector: SparseVector,
-    ) -> None:
-        """Upsert a file-level point."""
-        client = await self._get_client()
-
-        point = PointStruct(
-            id=self._point_id("file", file.path),
-            vector={
-                "dense": dense_vector,
-                "sparse": QdrantSparseVector(
-                    indices=sparse_vector.indices,
-                    values=sparse_vector.values,
-                ),
-            },
-            payload={
-                "type": "file",
-                "path": file.path,
-                "abs_path": file.abs_path,
-                "language": file.language,
-                "file_hash": file.file_hash,
-                "summary": file.summary,
-                "line_count": file.line_count,
-                "size_bytes": file.size_bytes,
-                "mtime": file.mtime,
-                "indexed_at": datetime.now(UTC).isoformat(),
-            },
-        )
-
-        await _finish_qdrant_write(
-            client.upsert(
-                collection,
-                [point],
-                wait=True,
-                ordering=WriteOrdering.STRONG,
-            )
-        )
-
-    async def upsert_chunk(
-        self,
-        collection: str,
-        chunk: ChunkPoint,
-        dense_vector: list[float],
-        sparse_vector: SparseVector,
-        ordinal: int,
-    ) -> None:
-        """Upsert a chunk-level point.
-
-        Args:
-            ordinal: Position of the chunk within its file. Required, and
-                required to be distinct across a file's chunks, because path
-                and start line do not identify a chunk on their own; see
-                ``_point_id``.
-        """
-        client = await self._get_client()
-
-        point = PointStruct(
-            id=self._point_id("chunk", chunk.path, chunk.start_line, ordinal),
-            vector={
-                "dense": dense_vector,
-                "sparse": QdrantSparseVector(
-                    indices=sparse_vector.indices,
-                    values=sparse_vector.values,
-                ),
-            },
-            payload={
-                "type": "chunk",
-                "path": chunk.path,
-                "abs_path": chunk.abs_path,
-                "language": chunk.language,
-                "file_hash": chunk.file_hash,
-                "chunk_type": chunk.chunk_type,
-                "name": chunk.name,
-                "start_line": chunk.start_line,
-                "end_line": chunk.end_line,
-                "content": chunk.content,
-                "context": chunk.context,
-                "indexed_at": datetime.now(UTC).isoformat(),
-            },
-        )
-
-        await _finish_qdrant_write(
-            client.upsert(
-                collection,
-                [point],
-                wait=True,
-                ordering=WriteOrdering.STRONG,
-            )
-        )
-
     async def upsert_batch(
         self,
         collection: str,
@@ -561,10 +502,6 @@ class QdrantStorage:
             await _quiesce_tasks(tasks)
             raise
 
-    async def delete_by_path(self, collection: str, path: str) -> None:
-        """Delete all points for a file path."""
-        await self._core.delete_by_filter(collection, "path", path)
-
     async def delete_by_paths_batch(
         self,
         collection: str,
@@ -615,122 +552,42 @@ class QdrantStorage:
 
         return processed
 
-    async def get_stored_content_for_path(self, collection: str, path: str) -> list[str]:
-        """
-        Get vocabulary text for a file path (summary + all reconstructed chunks).
-
-        New chunk payloads retain imports, so their registered text can be rebuilt
-        exactly from the stored content. Legacy chunks without that field fall back
-        to raw content and log a warning because their import and truncated-tail
-        tokens cannot be recovered.
-
-        Returns:
-            List of text strings for tokenization.
-        """
-        client = await self._get_client()
-
-        texts: list[str] = []
-        legacy_chunks = 0
-        offset = None
-
-        while True:
-            points, offset = await client.scroll(
-                collection,
-                scroll_filter=Filter(
-                    must=[
-                        FieldCondition(key="path", match=MatchValue(value=path)),
-                    ],
-                ),
-                limit=1000,
-                offset=offset,
-                with_payload=["type", "summary", "content", "imports"],
-            )
-
-            batch_texts, batch_legacy = self._vocabulary_texts(points)
-            texts.extend(batch_texts)
-            legacy_chunks += batch_legacy
-
-            if offset is None:
-                break
-
-        if legacy_chunks:
-            logger.warning(
-                "Used raw stored content for %d legacy chunk point(s) at %s; "
-                "vocabulary removal may omit import or truncated-content tokens",
-                legacy_chunks,
-                path,
-            )
-
-        return texts
-
-    @staticmethod
-    def _vocabulary_texts(points: list[Any]) -> tuple[list[str], int]:
-        """Reconstruct the exact sparse-vocabulary text from Qdrant payloads."""
-        texts: list[str] = []
-        legacy_chunks = 0
-        for point in points:
-            payload = point.payload
-            if not payload:
-                continue
-            if payload.get("type") == "file":
-                summary = payload.get("summary", "")
-                texts.append(summary if isinstance(summary, str) else "")
-            elif payload.get("type") == "chunk":
-                content = payload.get("content", "")
-                content = content if isinstance(content, str) else ""
-                if "imports" not in payload:
-                    legacy_chunks += 1
-                    texts.append(content)
-                    continue
-                stored_imports = payload.get("imports")
-                imports = (
-                    [item for item in stored_imports if isinstance(item, str)]
-                    if isinstance(stored_imports, list)
-                    else []
-                )
-                texts.append(build_chunk_vocabulary_text(content, imports))
-        return texts, legacy_chunks
-
-    @staticmethod
-    def _index_document_filter() -> Filter:
-        """Filter to file and chunk points, excluding collection metadata."""
-        return Filter(
-            should=[
-                FieldCondition(key="type", match=MatchValue(value="file")),
-                FieldCondition(key="type", match=MatchValue(value="chunk")),
-            ]
-        )
-
     async def count_index_documents(self, collection: str) -> int:
         """Count file and chunk points that contribute vocabulary documents."""
         client = await self._get_client()
         result = await client.count(
             collection_name=collection,
-            count_filter=self._index_document_filter(),
+            count_filter=Filter(must=[_DOCUMENTS]),
             exact=True,
         )
         return result.count
 
-    @staticmethod
-    def _sparse_indices(point: Any, collection: str) -> list[int]:
-        """Read one named sparse vector, failing closed on malformed state."""
-        vectors = point.vector
-        sparse = vectors.get("sparse") if isinstance(vectors, dict) else None
-        sparse_value: Any = sparse
-        if sparse is None:
-            raise RuntimeError(f"Point {point.id!r} in {collection} has no named sparse vector")
-        if hasattr(sparse_value, "indices"):
-            indices = list(sparse_value.indices)
-        elif isinstance(sparse_value, dict) and isinstance(sparse_value.get("indices"), list):
-            indices = list(sparse_value["indices"])
-        else:
-            raise RuntimeError(f"Malformed sparse vector on point {point.id!r} in {collection}")
-        if not all(
-            isinstance(index, int) and not isinstance(index, bool) and index >= 0
-            for index in indices
-        ):
-            raise RuntimeError(f"Invalid sparse indices on point {point.id!r} in {collection}")
-        return indices
+    async def sample_documents(
+        self, collection: str, limit: int = 10
+    ) -> list[tuple[str, list[int]]]:
+        """Return the text and sparse indices of a few documents.
+
+        The text is what the vector was made from, or "" for a chunk stored by an
+        early release, which kept neither its imports nor all of its content.
+        """
+        client = await self._get_client()
+        records, _ = await client.scroll(
+            collection,
+            scroll_filter=Filter(must=[_DOCUMENTS]),
+            limit=limit,
+            with_payload=["type", "summary", "content", "imports"],
+            with_vectors=["sparse"],
+        )
+        documents = []
+        for record in records:
+            payload = record.payload or {}
+            text = ""
+            if payload.get("type") == "file":
+                text = payload.get("summary") or ""
+            elif "imports" in payload:
+                text = build_chunk_vocabulary_text(payload.get("content") or "", payload["imports"])
+            documents.append((text, _stored_indices(record, collection)))
+        return documents
 
     async def get_stored_sparse_indices_by_paths(
         self,
@@ -739,38 +596,17 @@ class QdrantStorage:
         path_batch_size: int = 100,
     ) -> dict[str, list[list[int]]]:
         """Return exact sparse token indices for many paths in bounded scans."""
-        if not paths:
-            return {}
-        client = await self._get_client()
         result: dict[str, list[list[int]]] = {path: [] for path in paths}
-        unique_paths = sorted(set(paths))
-
-        for start in range(0, len(unique_paths), path_batch_size):
-            path_batch = unique_paths[start : start + path_batch_size]
-            offset = None
-            while True:
-                points, offset = await client.scroll(
-                    collection,
-                    scroll_filter=Filter(
-                        must=[
-                            FieldCondition(
-                                key="path",
-                                match=MatchAny(any=path_batch),
-                            )
-                        ]
-                    ),
-                    limit=1000,
-                    offset=offset,
-                    with_payload=["path"],
-                    with_vectors=["sparse"],
-                )
-                for point in points:
-                    payload = point.payload or {}
-                    path = payload.get("path")
-                    if isinstance(path, str) and path in result:
-                        result[path].append(self._sparse_indices(point, collection))
-                if offset is None:
-                    break
+        for batch in batched(sorted(result), path_batch_size):
+            async for record in self._core.scroll_records(
+                collection,
+                [FieldCondition(key="path", match=MatchAny(any=list(batch)))],
+                payload_fields=["path"],
+                with_vectors=["sparse"],
+            ):
+                path = (record.payload or {}).get("path")
+                if path in result:
+                    result[path].append(_stored_indices(record, collection))
         return result
 
     async def iter_stored_sparse_indices(
@@ -779,33 +615,24 @@ class QdrantStorage:
         batch_size: int = 1000,
     ) -> AsyncIterator[list[list[int]]]:
         """Stream each indexed document's exact sparse vocabulary indices."""
-        client = await self._get_client()
-        offset = None
-        while True:
-            points, offset = await client.scroll(
-                collection,
-                scroll_filter=self._index_document_filter(),
-                limit=batch_size,
-                offset=offset,
-                with_payload=False,
-                with_vectors=["sparse"],
-            )
-            batch: list[list[int]] = []
-            for point in points:
-                batch.append(self._sparse_indices(point, collection))
-            if batch:
+        batch: list[list[int]] = []
+        async for record in self._core.scroll_records(
+            collection,
+            [_DOCUMENTS],
+            payload_fields=["type"],
+            with_vectors=["sparse"],
+            limit=batch_size,
+        ):
+            batch.append(_stored_indices(record, collection))
+            if len(batch) == batch_size:
                 yield batch
-            if offset is None:
-                break
+                batch = []
+        if batch:
+            yield batch
 
     # =========================================================================
     # Indexed Files Queries - Code-search-specific
     # =========================================================================
-
-    async def get_indexed_files(self, collection: str) -> dict[str, str]:
-        """Get map of path -> file_hash for all indexed files."""
-        metadata = await self.get_indexed_files_metadata(collection)
-        return {path: meta["file_hash"] for path, meta in metadata.items()}
 
     async def get_indexed_files_metadata(self, collection: str) -> dict[str, dict[str, Any]]:
         """
@@ -814,39 +641,23 @@ class QdrantStorage:
         Returns:
             Dict mapping rel_path -> {"file_hash", "mtime", "size_bytes"}
         """
-        client = await self._get_client()
-
         result: dict[str, dict[str, Any]] = {}
-        offset = None
-
-        while True:
-            points, offset = await client.scroll(
-                collection,
-                scroll_filter=Filter(
-                    must=[
-                        FieldCondition(key="type", match=MatchValue(value="file")),
-                    ],
-                ),
-                limit=5000,
-                offset=offset,
-                with_payload=["path", "file_hash", "mtime", "size_bytes"],
-            )
-
-            for point in points:
-                if point.payload:
-                    path = point.payload.get("path")
-                    if path is None:
-                        logger.warning(f"Point missing 'path' in payload: {point.id}")
-                        continue
-                    result[path] = {
-                        "file_hash": point.payload.get("file_hash", ""),
-                        "mtime": point.payload.get("mtime", 0.0),
-                        "size_bytes": point.payload.get("size_bytes", 0),
-                    }
-
-            if offset is None:
-                break
-
+        async for record in self._core.scroll_records(
+            collection,
+            [FieldCondition(key="type", match=MatchValue(value="file"))],
+            payload_fields=["path", "file_hash", "mtime", "size_bytes"],
+            limit=5000,
+        ):
+            payload = record.payload or {}
+            path = payload.get("path")
+            if path is None:
+                logger.warning(f"Point missing 'path' in payload: {record.id}")
+                continue
+            result[path] = {
+                "file_hash": payload.get("file_hash", ""),
+                "mtime": payload.get("mtime", 0.0),
+                "size_bytes": payload.get("size_bytes", 0),
+            }
         return result
 
     # =========================================================================
@@ -866,7 +677,7 @@ class QdrantStorage:
         fields). ``path_text_tokens`` is a whole-token AND constraint:
         MatchText against the text-indexed ``path`` field. Callers must
         only pass tokens when the text indexes are known to exist
-        (_ensure_text_indexes returned True) — an unindexed MatchText is
+        (_ensure_text_indexes returned True): an unindexed MatchText is
         evaluated with Qdrant's default tokenization and is not trusted.
         """
         conditions: list[FieldCondition] = []
@@ -877,6 +688,22 @@ class QdrantStorage:
                 FieldCondition(key="path", match=MatchText(text=" ".join(path_text_tokens)))
             )
         return conditions
+
+    @classmethod
+    def _conditions(
+        cls,
+        mode: Literal["file", "chunk", "both"],
+        language: str | None,
+        restrict_paths: list[str] | None,
+        path_text_tokens: list[str] | None,
+    ) -> list[FieldCondition]:
+        """Build the must-conditions every kind of search shares."""
+        conditions: list[FieldCondition] = []
+        if mode != "both":
+            conditions.append(FieldCondition(key="type", match=MatchValue(value=mode)))
+        if language:
+            conditions.append(FieldCondition(key="language", match=MatchValue(value=language)))
+        return conditions + cls._path_pushdown_conditions(restrict_paths, path_text_tokens)
 
     async def hybrid_search(
         self,
@@ -897,84 +724,38 @@ class QdrantStorage:
 
         Delegates RRF computation to vector-core's HybridSearcher while handling
         code-search-specific filtering (mode, language) and result conversion.
+        Scores are sums of ``weight / (rrf_k + rank)``: at most 0.03 by default,
+        and meaningful only relative to each other.
 
         Args:
             prefetch_limit: How many candidates to fetch from each search type.
                            Higher = better quality but slower. Default from settings.
             dense_weight: Weight for dense (semantic) vectors in RRF. Default from settings.
-            sparse_weight: Weight for sparse (TF-IDF) vectors in RRF. Default from settings.
+            sparse_weight: Weight for sparse (keyword) vectors in RRF. Default from settings.
             restrict_paths: Exact path set to constrain retrieval to (MatchAny).
             path_text_tokens: Whole tokens that must appear in the path
-                (MatchText; requires the text indexes — see
+                (MatchText; requires the text indexes, see
                 _path_pushdown_conditions).
         """
-        # Build code-search-specific filters
-        filter_conditions: list[FieldCondition] = []
-        if mode == "file":
-            filter_conditions.append(FieldCondition(key="type", match=MatchValue(value="file")))
-        elif mode == "chunk":
-            filter_conditions.append(FieldCondition(key="type", match=MatchValue(value="chunk")))
-        if language:
-            filter_conditions.append(
-                FieldCondition(key="language", match=MatchValue(value=language))
-            )
-        filter_conditions.extend(self._path_pushdown_conditions(restrict_paths, path_text_tokens))
-
-        # Use vector-core's HybridSearcher for RRF fusion
         searcher = HybridSearcher(
             storage=self._core,
             dense_weight=dense_weight if dense_weight is not None else settings.dense_weight,
             sparse_weight=sparse_weight if sparse_weight is not None else settings.sparse_weight,
             rrf_k=settings.rrf_k,
         )
-
-        generic_results = await searcher.search(
+        found = await searcher.search(
             collection=collection,
             dense_query=dense_query,
             sparse_query=sparse_query,
             limit=limit,
             prefetch_limit=max(prefetch_limit or settings.rrf_prefetch_limit, limit),
-            filter_conditions=filter_conditions if filter_conditions else None,
+            filter_conditions=self._conditions(mode, language, restrict_paths, path_text_tokens)
+            or None,
             dense_weight=dense_weight,
             sparse_weight=sparse_weight,
         )
-
-        # Convert generic SearchResult to code-search-specific SearchResult
-        results = []
-        for generic in generic_results:
-            p = generic.payload or {}
-            point_type = p.get("type", "unknown")
-
-            # Skip results with missing path (malformed data)
-            path = p.get("path")
-            if not path:
-                logger.warning(
-                    f"Skipping hybrid search result with missing path: score={generic.score}"
-                )
-                continue
-
-            result = SearchResult(
-                path=path,
-                score=generic.score,
-                point_type=point_type,
-                language=p.get("language", ""),
-            )
-
-            if point_type == "file":
-                result.summary = p.get("summary")
-                result.line_count = p.get("line_count")
-            elif point_type == "chunk":
-                result.chunk_type = p.get("chunk_type")
-                result.name = p.get("name")
-                result.start_line = p.get("start_line")
-                result.end_line = p.get("end_line")
-                result.content = p.get("content")
-                result.start_byte = p.get("start_byte")
-                result.end_byte = p.get("end_byte")
-
-            results.append(result)
-
-        return results
+        results = (_search_result(hit.payload, hit.score) for hit in found)
+        return [result for result in results if result is not None]
 
     # =========================================================================
     # Sparse-Only Search - Fallback when embedding service is unavailable
@@ -991,11 +772,9 @@ class QdrantStorage:
         path_text_tokens: list[str] | None = None,
     ) -> list[SearchResult]:
         """
-        Sparse-only search using TF-IDF vectors when embedding service is unavailable.
+        Keyword search with sparse vectors alone, when the embedding service is unavailable.
 
-        This is a degraded fallback that provides keyword-based results when the
-        dense embedding service is down. Results are marked with
-        degraded=True to indicate reduced search quality.
+        This is a degraded fallback, so its results are marked with degraded=True.
 
         Args:
             collection: Collection name
@@ -1011,22 +790,7 @@ class QdrantStorage:
             List of SearchResult with degraded=True
         """
         client = await self._get_client()
-
-        # Build filters
-        filter_conditions: list[FieldCondition] = []
-        if mode == "file":
-            filter_conditions.append(FieldCondition(key="type", match=MatchValue(value="file")))
-        elif mode == "chunk":
-            filter_conditions.append(FieldCondition(key="type", match=MatchValue(value="chunk")))
-        if language:
-            filter_conditions.append(
-                FieldCondition(key="language", match=MatchValue(value=language))
-            )
-        filter_conditions.extend(self._path_pushdown_conditions(restrict_paths, path_text_tokens))
-
-        query_filter = Filter(must=filter_conditions) if filter_conditions else None  # type: ignore[arg-type]
-
-        # Search using only sparse vectors
+        conditions = self._conditions(mode, language, restrict_paths, path_text_tokens)
         response = await client.query_points(
             collection,
             query=QdrantSparseVector(
@@ -1035,46 +799,13 @@ class QdrantStorage:
             ),
             using="sparse",
             limit=limit,
-            query_filter=query_filter,
+            query_filter=Filter(must=conditions) if conditions else None,  # type: ignore[arg-type]
         )
-
-        # Convert to SearchResult with degraded flag
-        results = []
-        for point in response.points:
-            p = point.payload or {}
-            point_type = p.get("type", "unknown")
-
-            # Skip results with missing path (malformed data)
-            path = p.get("path")
-            if not path:
-                logger.warning(
-                    f"Skipping sparse search result with missing path: point_id={point.id}"
-                )
-                continue
-
-            result = SearchResult(
-                path=path,
-                score=point.score or 0.0,
-                point_type=point_type,
-                language=p.get("language", ""),
-                degraded=True,  # Mark as degraded mode
-            )
-
-            if point_type == "file":
-                result.summary = p.get("summary")
-                result.line_count = p.get("line_count")
-            elif point_type == "chunk":
-                result.chunk_type = p.get("chunk_type")
-                result.name = p.get("name")
-                result.start_line = p.get("start_line")
-                result.end_line = p.get("end_line")
-                result.content = p.get("content")
-                result.start_byte = p.get("start_byte")
-                result.end_byte = p.get("end_byte")
-
-            results.append(result)
-
-        return results
+        results = (
+            _search_result(point.payload, point.score or 0.0, degraded=True)
+            for point in response.points
+        )
+        return [result for result in results if result is not None]
 
     # =========================================================================
     # Exact Match Search - Code-search-specific (fallback for semantic failures)
@@ -1128,6 +859,9 @@ class QdrantStorage:
     # per-symbol match count keeps that from happening while bounding both the
     # scan cost and the memory held during ranking.
     _EXACT_MATCH_RANK_POOL = 500
+
+    # Score of an exact match in a symbol's name; summaries score 2.0, content 1.0.
+    _NAME_SCORE = 3.0
 
     # Payload fields needed for exact match search (avoiding full content load)
     # This reduces payload size significantly (2-10x faster for large codebases)
@@ -1232,9 +966,10 @@ class QdrantStorage:
         path_text_tokens: list[str] | None = None,
         path_predicate: Callable[[str], bool] | None = None,
         rank: bool = True,
+        names_only: bool = False,
     ) -> list[SearchResult]:
         """
-        Fallback exact substring search for when semantic search fails.
+        Exact search for a phrase in the stored content, names and summaries.
 
         Scans stored content/name/summary fields for word-boundary
         matches. For eligible queries (see _text_prefilter_applicable) a
@@ -1279,6 +1014,10 @@ class QdrantStorage:
         pool up to ``limit``, not a scan cut short once enough name/summary
         matches are reached and then dropped, which would starve the lower
         tier across later scroll pages. ``scan_cap`` still bounds the scan.
+
+        names_only looks up what is defined under a name. It reads nothing but
+        the points whose name contains it, and never scans the collection, so
+        it is cheap enough to accompany another search.
         """
         # An empty or whitespace-only query has no phrase to match. Without this
         # guard re.escape("") yields a zero-width r"\b\b" pattern that matches
@@ -1289,20 +1028,7 @@ class QdrantStorage:
 
         client = await self._get_client()
         query_lower = query.lower()
-
-        # Build filter
-        filter_conditions = []
-        if mode == "file":
-            filter_conditions.append(FieldCondition(key="type", match=MatchValue(value="file")))
-        elif mode == "chunk":
-            filter_conditions.append(FieldCondition(key="type", match=MatchValue(value="chunk")))
-        if language:
-            filter_conditions.append(
-                FieldCondition(key="language", match=MatchValue(value=language))
-            )
-        filter_conditions.extend(self._path_pushdown_conditions(restrict_paths, path_text_tokens))
-
-        query_filter = Filter(must=filter_conditions) if filter_conditions else None  # type: ignore[arg-type]
+        conditions = self._conditions(mode, language, restrict_paths, path_text_tokens)
 
         # Pre-compile regex pattern outside loop with IGNORECASE (15-25% faster fallback search)
         # Using IGNORECASE avoids .lower() calls on each field
@@ -1324,44 +1050,35 @@ class QdrantStorage:
             logger.warning(f"Regex compilation failed for query '{query[:50]}': {e}")
             compiled_pattern = None  # Fall back to substring search
 
+        async def scan(scroll_filter: Filter | None) -> list[SearchResult]:
+            return await self._exact_match_scan(
+                client,
+                collection,
+                scroll_filter,
+                compiled_pattern,
+                query_lower,
+                query,
+                limit,
+                path_predicate=path_predicate,
+                rank=rank,
+            )
+
         if self._text_prefilter_applicable(query) and await self._ensure_text_indexes(collection):
-            text_conditions = [
-                FieldCondition(key=field, match=MatchText(text=query))
-                for field in self._TEXT_INDEX_FIELDS
-            ]
-            fast_filter = Filter(must=filter_conditions, should=text_conditions)  # type: ignore[arg-type]
+            fields = ("name",) if names_only else self._TEXT_INDEX_FIELDS
+            candidates = [FieldCondition(key=f, match=MatchText(text=query)) for f in fields]
             try:
-                results = await self._exact_match_scan(
-                    client,
-                    collection,
-                    fast_filter,
-                    compiled_pattern,
-                    query_lower,
-                    query,
-                    limit,
-                    path_predicate=path_predicate,
-                    rank=rank,
-                )
+                results = await scan(Filter(must=conditions, should=candidates))  # type: ignore[arg-type]
             except Exception as e:
-                logger.warning(
-                    f"Full-text pre-filtered scan failed for {collection}; "
-                    f"falling back to exhaustive scan: {e}"
-                )
+                logger.warning(f"Full-text pre-filtered scan failed for {collection}: {e}")
                 results = []
+            if names_only:
+                return [result for result in results if result.score == self._NAME_SCORE]
             if results:
                 return results
 
-        return await self._exact_match_scan(
-            client,
-            collection,
-            query_filter,
-            compiled_pattern,
-            query_lower,
-            query,
-            limit,
-            path_predicate=path_predicate,
-            rank=rank,
-        )
+        if names_only:
+            return []
+        return await scan(Filter(must=conditions) if conditions else None)  # type: ignore[arg-type]
 
     async def _exact_match_scan(  # noqa: PLR0912, PLR0915
         self,
@@ -1405,7 +1122,7 @@ class QdrantStorage:
 
         # Early termination thresholds
         _EARLY_TERMINATION_THRESHOLD = 10
-        _HIGH_QUALITY_SCORE = 2.5  # Name match (3.0) or summary match (2.0)
+        _HIGH_QUALITY_SCORE = 2.5  # Reached by name matches only
 
         def _safe_regex_search(
             compiled: re.Pattern[str] | None,
@@ -1474,44 +1191,15 @@ class QdrantStorage:
                 content_match = _safe_regex_search(compiled_pattern, content, query_lower)
 
                 if name_match or summary_match or content_match:
-                    # Skip results with missing path (malformed data)
-                    path = p.get("path")
-                    if not path:
-                        logger.warning(
-                            f"Skipping exact match result with missing path: point_id={point.id}"
-                        )
-                        continue
-
                     # Field-based scoring: name > summary > content
-                    if name_match:
-                        score = 3.0  # Name match gets highest score
-                    elif summary_match:
-                        score = 2.0  # Summary match medium
-                    else:
-                        score = 1.0  # Content match baseline
+                    score = self._NAME_SCORE if name_match else 2.0 if summary_match else 1.0
+                    result = _search_result(p, score)
+                    if result is None:
+                        continue
 
                     # Track high-quality results for early termination
                     if score >= _HIGH_QUALITY_SCORE:
                         high_quality_count += 1
-
-                    result = SearchResult(
-                        path=path,
-                        score=score,
-                        point_type=point_type,
-                        language=p.get("language", ""),
-                    )
-
-                    if point_type == "file":
-                        result.summary = p.get("summary")
-                        result.line_count = p.get("line_count")
-                    elif point_type == "chunk":
-                        result.chunk_type = p.get("chunk_type")
-                        result.name = name
-                        result.start_line = p.get("start_line")
-                        result.end_line = p.get("end_line")
-                        result.content = p.get("content")
-                        result.start_byte = p.get("start_byte")
-                        result.end_byte = p.get("end_byte")
 
                     results.append(result)
 

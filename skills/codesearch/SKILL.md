@@ -9,17 +9,20 @@ Use it when you know what code does. Use `rg` or `grep` for exact text or exhaus
 
 ```sh
 codesearch retry with backoff -p repo-a -p repo-b --global
-codesearch search error handling --since main
+codesearch error handling --since main --prefix src
+codesearch '"exact phrase"'    # double quotes around the whole query, single quotes for the shell
 codesearch similar -F snippet.py
 codesearch refs UserService
 codesearch index --dry-run --show-files
 codesearch collections cleanup
 ```
 
-Query syntax: `fn:NAME`, `class:NAME`, `struct:NAME`, `path:PREFIX`, `-path:PATTERN`, `file:GLOB`, `scope:function`, `"exact phrase"`.
+Query syntax: `fn:NAME`, `class:NAME`, `struct:NAME`, `path:PART`, `-path:PART`, `file:GLOB`, `scope:function`.
 
-- `--json` prints one JSON object; diagnostics go to stderr.
+- The first search builds the index, which can take minutes. Later ones update it.
+- Without `-p`, uses the Git root, or the current directory outside Git. `-p subdir` reuses the index of an indexed parent.
+- `--since` takes a revision, `2026-12-01` or `3.days.ago`, and includes uncommitted and untracked files.
+- `--json` prints one object: `results`, `truncated` and `notes`, or `error`. Notes also go to stderr.
 - `codesearch -- status` searches for a command name as text.
-- Without `-p`, uses the Git root, or the current directory outside Git.
 - Add `--apply` to apply cleanup, retirement, or vocabulary repairs.
 - Run `codesearch <cmd> --help` for options.

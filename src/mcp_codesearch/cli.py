@@ -1,8 +1,9 @@
 """``codesearch``: semantic code search from the command line.
 
-Only the standard library is imported at module level, so ``--help``,
-``--version`` and ``skill`` start instantly. Backends load inside the command
-handlers, and only ``codesearch mcp`` imports the MCP SDK.
+Only the standard library, and conventions of vector-core that need nothing else,
+are imported at module level, so ``--help``, ``--version`` and ``skill`` start
+instantly. Backends load inside the command handlers, and only ``codesearch mcp``
+imports the MCP SDK.
 """
 
 from __future__ import annotations
@@ -10,28 +11,38 @@ from __future__ import annotations
 import argparse
 import sys
 from collections.abc import Awaitable, Callable, Sequence
+from itertools import pairwise
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, NoReturn
+
+from vector_core.cli_utils import (
+    emit_error,
+    emit_json,
+    make_list_envelope,
+    run_cli,
+    suggest_command,
+    warn_truncated,
+)
 
 from mcp_codesearch import __version__
 
 if TYPE_CHECKING:
     from mcp_codesearch.cli_format import Printer
-    from mcp_codesearch.ops.models import MultiSearchOpResult
+    from mcp_codesearch.ops.models import MultiSearchOpResult, SearchOpResult
 
 COMMANDS = frozenset("search similar refs status index collections mcp skill".split())
+_COLLECTION_COMMANDS = frozenset("ls list rm delete cleanup retire".split())
 
 # Query syntax that would otherwise parse as an option (``-path:test`` reads as ``-p ath:test``).
 _EXCLUDE_TOKEN = "-path:"
-_QUERY_VALUE_OPTIONS = frozenset(
-    (
-        "-p --path -m --mode -n --limit -l --lang --language --prefix --exclude -f --format --since"
-    ).split()
+# Options that only a search has, those that take a value first.
+_SEARCH_VALUE_OPTIONS = frozenset(
+    "-m --mode -n --limit -l --lang --language --prefix --exclude -f --format --since".split()
 )
-
+_SEARCH_OPTIONS = _SEARCH_VALUE_OPTIONS | {"--global", "--files"}
 # Options that consume the next argument, so implicit-search routing can skip
 # their values when looking for the first positional.
-_VALUE_OPTIONS = _QUERY_VALUE_OPTIONS | frozenset({"-F", "--file"})
+_VALUE_OPTIONS = _SEARCH_VALUE_OPTIONS | {"-p", "--path", "-F", "--file"}
 
 _SHORT_USAGE = """\
 usage: codesearch [search] QUERY [-p PATH] [-n N] [-l LANG] [--json]
@@ -46,11 +57,16 @@ A query that is not a command name runs a search, so 'codesearch auth middleware
 equals 'codesearch search auth middleware'. Use 'codesearch -- QUERY' to search
 for a word that is also a command name.
 
-Query syntax: fn:NAME, class:NAME, struct:NAME, path:PREFIX, -path:PATTERN,
-file:GLOB, scope:function|class, "exact phrase".
+Query syntax: fn:NAME, class:NAME, struct:NAME, path:PART, -path:PART, file:GLOB,
+scope:function|class|test|impl. A whole query in double quotes matches exactly;
+the shell needs quotes of its own around them: '"exact phrase"'.
 
-Without -p, commands use the enclosing git repository root, or the current
-directory outside a repository.
+Without -p, or with '-p .', commands use the root of the enclosing Git repository,
+or the current directory outside of one. A search with -p in part of an indexed
+codebase uses the index of that codebase.
+
+With --json, stdout holds one JSON object, also for an error:
+{"error": {"code": ..., "message": ...}}.
 
 Exit status: 0 success (including no results), 1 runtime error, 2 usage error,
 130 interrupted.
@@ -59,59 +75,66 @@ Exit status: 0 success (including no results), 1 runtime error, 2 usage error,
 Handler = Callable[[argparse.Namespace, "Printer"], Awaitable[int]]
 
 
-def resolve_target_path(explicit: str | None) -> str:
-    """Codebase root to operate on.
+def _is_option(arg: str) -> bool:
+    """Whether ``arg`` is an option, and not ``-`` or query syntax that looks like one."""
+    is_query = arg.startswith(_EXCLUDE_TOKEN) and len(arg) > len(_EXCLUDE_TOKEN)
+    return arg.startswith("-") and arg != "-" and not is_query
 
-    An explicit path is used as given. Otherwise the enclosing git repository
-    root is used, so running from a subdirectory reuses the repository's index
-    instead of creating a second one; outside a repository, the current directory.
+
+def _split_option(option: str) -> tuple[list[str], str]:
+    """Return the options that one argument holds, and the value it has for the last.
+
+    ``--limit=5`` and ``-n5`` are one option with its value, and ``-qn5`` are two.
     """
-    if explicit is not None:
-        return str(Path(explicit).expanduser().resolve())
-    import subprocess  # noqa: PLC0415
-
-    try:
-        proc = subprocess.run(
-            ["git", "rev-parse", "--show-toplevel"],
-            capture_output=True,
-            text=True,
-            timeout=2,
-            check=False,
-        )
-    except (OSError, subprocess.SubprocessError):
-        proc = None
-    if proc is not None and proc.returncode == 0 and proc.stdout.strip():
-        return str(Path(proc.stdout.strip()).resolve())
-    return str(Path.cwd().resolve())
+    if option.startswith("--"):
+        name, _, value = option.partition("=")
+        return [name], value
+    names = []
+    for end, letter in enumerate(option[1:], 2):
+        names.append(f"-{letter}")
+        if names[-1] in _VALUE_OPTIONS:
+            return names, option[end:].removeprefix("=")
+    return names, ""
 
 
-def _is_query_token(arg: str) -> bool:
-    """Whether ``arg`` is query syntax that merely looks like an option."""
-    return arg.startswith(_EXCLUDE_TOKEN) and len(arg) > len(_EXCLUDE_TOKEN)
+def _takes_next(option: str) -> bool:
+    """Whether the value of an option is the next argument: in ``-n 5`` and ``-qn 5``."""
+    names, value = _split_option(option)
+    return names[-1] in _VALUE_OPTIONS and not value and "=" not in option
 
 
-def _partition_query_args(
-    rest: Sequence[str], value_opts: frozenset[str]
-) -> tuple[list[str], list[str]]:
-    """Split query command args into options and positionals, preserving order."""
+def _partition(args: Sequence[str]) -> tuple[list[str], list[str]]:
+    """Split arguments into options with their values and positionals, preserving order."""
     options: list[str] = []
     positionals: list[str] = []
-    i = 0
-    while i < len(rest):
-        arg = rest[i]
+    rest = iter(args)
+    for arg in rest:
         if arg == "--":
-            positionals.extend(rest[i + 1 :])
-            break
-        if arg.startswith("-") and arg != "-" and not _is_query_token(arg):
-            options.append(arg)
-            if arg in value_opts and i + 1 < len(rest) and rest[i + 1] != "--":
-                options.append(rest[i + 1])
-                i += 2
-                continue
-        else:
+            positionals.extend(rest)
+        elif not _is_option(arg):
             positionals.append(arg)
-        i += 1
+        elif _takes_next(arg) and (value := next(rest, None)) is not None:
+            if value == "--":  # the value is missing, which the parser will report
+                options.append(arg)
+                positionals.extend(rest)
+            else:
+                options += [arg, value]
+        else:
+            options.append(arg)
     return options, positionals
+
+
+def _first_positional(args: Sequence[str]) -> int | None:
+    """Index of the first argument that is neither an option nor the value of one."""
+    skip = False
+    for i, arg in enumerate(args):
+        if skip:
+            skip = False
+        elif arg == "--" or not _is_option(arg):
+            return i
+        else:
+            skip = _takes_next(arg)
+    return None
 
 
 def route_argv(argv: Sequence[str]) -> list[str]:
@@ -119,36 +142,72 @@ def route_argv(argv: Sequence[str]) -> list[str]:
 
     Inserts ``search`` when the first positional is not a command name. For
     search, gathers intermixed options before ``--`` and query tokens (including
-    ``-path:PATTERN``) after it.
+    ``-path:PATTERN``) after it. A lone ``help`` shows the help, and a lone ``ls``
+    or ``list`` the collections, as in related tools.
     """
     args = list(argv)
-    pre_cmd: list[str]
-    cmd: str
-    rest: list[str]
-    skip = False
-    for idx, arg in enumerate(args):
-        if skip:
-            skip = False
-        elif arg == "--":
-            pre_cmd, cmd, rest = [], "search", args
-            break
-        elif arg.startswith("-") and arg != "-" and not _is_query_token(arg):
-            skip = arg in _VALUE_OPTIONS
-        elif arg in COMMANDS:
-            if arg != "search":
-                return args
-            pre_cmd, cmd, rest = args[:idx], arg, args[idx + 1 :]
-            break
-        else:
-            pre_cmd, cmd, rest = [], "search", args
-            break
-    else:
+    first = _first_positional(args)
+    if first is None:
+        return args
+    word = args[first]
+    if word in COMMANDS and word != "search":
         return args
 
-    options, positionals = _partition_query_args(rest, _QUERY_VALUE_OPTIONS)
-    if positionals:
-        return [*pre_cmd, cmd, *options, "--", *positionals]
-    return [*pre_cmd, cmd, *options]
+    before: list[str] = []
+    if word == "search":
+        before, args = args[:first], args[first + 1 :]
+    options, positionals = _partition(args)
+    if word != "--" and positionals == [word]:
+        if word == "help":
+            return ["--help"]
+        if word in ("ls", "list"):
+            return ["collections", "ls", *options]
+    return [*before, "search", *options, *(["--", *positionals] if positionals else [])]
+
+
+def _one_edit_apart(a: str, b: str) -> bool:
+    """Whether two words differ by one letter that is extra, missing, wrong or swapped."""
+    short, long = sorted((a, b), key=len)
+    i = next((i for i, (x, y) in enumerate(zip(short, long, strict=False)) if x != y), len(short))
+    swapped = short[i : i + 2] == long[i : i + 2][::-1] and short[i + 2 :] == long[i + 2 :]
+    return swapped or long[i + 1 :] in (short[i:], short[i + 1 :])
+
+
+def _mistyped_command(argv: Sequence[str]) -> str | None:
+    """The command that a lone word most likely stands for.
+
+    Searching for it instead could index the current directory. The words have to be
+    almost equal, as a query can be any word, and an option that only a search has
+    settles it.
+    """
+    options, words = _partition(argv)
+    if (
+        not words
+        or words[0] in COMMANDS
+        or "--" in argv
+        or any(
+            _SEARCH_OPTIONS.intersection(_split_option(option)[0])
+            for option in options
+            if _is_option(option)
+        )
+    ):
+        return None
+    command = suggest_command(words[0], COMMANDS)
+    if command is None or len(command) < 4 or not _one_edit_apart(words[0].lower(), command):
+        return None
+    lone = len(words) == 1 or (command == "collections" and words[1] in _COLLECTION_COMMANDS)
+    return command if lone else None
+
+
+def _wants_json(routed: Sequence[str]) -> bool:
+    """Whether to print JSON, which a usage error must know before parsing succeeds."""
+    end = routed.index("--") if "--" in routed else len(routed)
+    for option, following in pairwise([*routed[:end], ""]):
+        if _is_option(option):
+            names, value = _split_option(option)
+            if names[-1] in ("-f", "--format") and (value or following) == "json":
+                return True
+    return "--json" in routed[:end]
 
 
 def _query(args: argparse.Namespace) -> str:
@@ -177,7 +236,10 @@ def _add_global_options(parser: argparse.ArgumentParser, *, level: int) -> None:
         return argparse.SUPPRESS if level else value
 
     parser.add_argument(
-        "--json", action="store_true", default=default(False), help="print JSON to stdout"
+        "--json",
+        action="store_true",
+        default=default(False),
+        help="print JSON to stdout, including errors",
     )
     parser.add_argument(
         "-q",
@@ -212,8 +274,17 @@ def _add_output_options(parser: argparse.ArgumentParser) -> None:
     )
 
 
-def build_parser() -> argparse.ArgumentParser:  # noqa: PLR0915
-    parser = argparse.ArgumentParser(
+def build_parser(*, json_errors: bool = False) -> argparse.ArgumentParser:  # noqa: PLR0915
+    class Parser(argparse.ArgumentParser):
+        """Used for every subcommand too."""
+
+        def error(self, message: str) -> NoReturn:
+            if json_errors:
+                emit_error("invalid_input", message, json_mode=True)
+                self.exit(2)
+            super().error(message)
+
+    parser = Parser(
         prog="codesearch",
         description="Semantic code search over locally indexed codebases.",
         epilog=_EPILOG,
@@ -240,7 +311,7 @@ def build_parser() -> argparse.ArgumentParser:  # noqa: PLR0915
         sub.add_argument(
             "-p",
             "--path",
-            help="codebase root (default: git root, or current directory)",
+            help="codebase (default: Git root, or current directory)",
             **kwargs,
         )
 
@@ -253,11 +324,17 @@ def build_parser() -> argparse.ArgumentParser:  # noqa: PLR0915
         action="store_true",
         help="with several -p paths, rank all results together instead of per codebase",
     )
-    search.add_argument("--since", metavar="REV", help="only files changed since REV or N.unit.ago")
+    search.add_argument(
+        "--since",
+        metavar="WHEN",
+        help="only files changed since a revision, an ISO date, or a time such as 3.days.ago",
+    )
     search.add_argument("-m", "--mode", choices=("both", "chunk", "file"), default="both")
     search.add_argument("-n", "--limit", type=_positive_int, default=10)
     search.add_argument("-l", "--lang", "--language", dest="lang", metavar="LANG")
-    search.add_argument("--prefix", metavar="PATH_PREFIX", help="only paths under this prefix")
+    search.add_argument(
+        "--prefix", metavar="PATH", help="only this directory or file below the searched path"
+    )
     search.add_argument(
         "--exclude", action="append", metavar="PATTERN", help="skip paths containing PATTERN"
     )
@@ -281,7 +358,7 @@ def build_parser() -> argparse.ArgumentParser:  # noqa: PLR0915
     refs.add_argument("--include-definition", action="store_true")
     _add_output_options(refs)
 
-    path_option(command("status", "show index status"))
+    path_option(command("status", "show the status of an index"))
     index = command("index", "index code or audit the sparse vocabulary")
     path_option(index)
     index_mode = index.add_mutually_exclusive_group()
@@ -303,7 +380,8 @@ def build_parser() -> argparse.ArgumentParser:  # noqa: PLR0915
     delete = command("rm", "delete one codebase's index", actions, 2, aliases=("delete",))
     delete.set_defaults(action="rm")
     target = delete.add_mutually_exclusive_group(required=True)
-    target.add_argument("--path", help="codebase root")
+    target.add_argument("path", nargs="?", metavar="PATH", help="codebase root")
+    target.add_argument("-p", "--path", dest="path_option", metavar="PATH", help="the same")
     target.add_argument("--id", dest="collection_id", help="collection ID, for orphans")
     cleanup = command(
         "cleanup", "find, and with --apply delete, collections whose codebase is gone", actions, 2
@@ -324,10 +402,26 @@ def build_parser() -> argparse.ArgumentParser:  # noqa: PLR0915
 # --------------------------------------------------------------------------- #
 
 
-def _hits(root: str, results: list[Any]) -> list[Any]:
+def _notes(result: SearchOpResult) -> list[str]:
+    """What to know about the hits in one codebase, most important first."""
+    scope = f"using the index of {result.path} for {result.prefix}/" if result.prefix else ""
+    return [note for note in (result.warning, scope, result.index.note) if note]
+
+
+def _print_found(
+    out: Printer, result: SearchOpResult, *, notes: Sequence[str] = (), empty: str, **details: Any
+) -> int:
+    """Print the hits in one codebase, or ``empty`` as a note."""
     from mcp_codesearch.cli_format import Hit  # noqa: PLC0415
 
-    return [Hit(root, r) for r in results]
+    out.found(
+        [Hit(result.path, r) for r in result.results],
+        truncated=result.truncated,
+        notes=[*_notes(result), *notes, *([] if result.results else [empty])],
+        path=result.path,
+        **details,
+    )
+    return 0
 
 
 async def _cmd_search(args: argparse.Namespace, out: Printer) -> int:
@@ -336,178 +430,69 @@ async def _cmd_search(args: argparse.Namespace, out: Printer) -> int:
 
     query = _query(args)
     paths = args.path or []
-    if args.since is not None:
-        if len(paths) > 1 or args.global_rank:
-            raise OpError(
-                "--since cannot be combined with multiple -p paths or --global", "validation"
-            )
-        if args.lang is not None or args.prefix is not None or args.exclude or args.mode != "both":
-            raise OpError(
-                "--since does not support -l, --prefix, --exclude, or -m other than both",
-                "validation",
-            )
-        return await _search_changed(args, out, query, paths[0] if paths else None)
     if len(paths) > 1:
-        return await _search_many(args, out, query, paths)
+        if args.since is not None or args.prefix is not None or args.exclude:
+            raise OpError("--since, --prefix and --exclude need a single -p path", "invalid_input")
+        found = await ops.run_search_multiple(
+            query,
+            paths,
+            mode=args.mode,
+            limit=args.limit,
+            language=args.lang,
+            global_ranking=args.global_rank,
+        )
+        return _print_multiple(found, out, query)
     if args.global_rank:
         out.note("--global has no effect with fewer than two -p paths")
 
-    result = await ops.run_code_search(
-        query,
-        _target(paths[0] if paths else None),
-        mode=args.mode,
-        limit=args.limit,
-        language=args.lang,
-        path_prefix=args.prefix,
-        exclude_paths=args.exclude,
-        use_cache=False,
-    )
-    hint = result.inferred_language
-    out.note(result.index.note)
-    out.note(f"query suggests {hint} code; add -l {hint} to filter" if hint else "")
-    hits = _hits(result.path, result.results)
-    if out.is_json:
-        out.json(
-            {
-                "query": query,
-                "path": result.path,
-                "index_note": result.index.note or None,
-                "language_hint": hint,
-                "results": [h.to_json() for h in hits],
-            }
+    options: dict[str, Any] = {
+        "path": paths[0] if paths else None,
+        "mode": args.mode,
+        "limit": args.limit,
+        "language": args.lang,
+        "path_prefix": args.prefix,
+        "exclude_paths": args.exclude,
+    }
+    if args.since is not None:
+        changed = await ops.run_search_changed(query, since=args.since, **options)
+        return _print_found(
+            out,
+            changed,
+            empty=ops.changed_no_match_message(changed, "'codesearch index --force'"),
+            query=query,
+            since=args.since,
+            changed_files=len(changed.changed_files),
         )
-    else:
-        out.hits(hits)
-    if not hits:
-        out.note("no results")
-    return 0
+    result = await ops.run_code_search(query, **options)
+    language = result.inferred_language
+    hint = [f"query suggests {language} code; add -l {language} to filter"] if language else []
+    return _print_found(out, result, notes=hint, empty="no results", query=query)
 
 
-async def _search_many(args: argparse.Namespace, out: Printer, query: str, paths: list[str]) -> int:
-    from mcp_codesearch.ops import search as ops  # noqa: PLC0415
-    from mcp_codesearch.ops.models import OpError  # noqa: PLC0415
-
-    if args.prefix or args.exclude:
-        raise OpError("--prefix and --exclude need a single -p path", "validation")
-    if not all(p.strip() for p in paths):
-        raise OpError("path cannot be empty", "validation")
-    result = await ops.run_search_multiple(
-        query,
-        [str(Path(p).expanduser()) for p in paths],
-        mode=args.mode,
-        limit=args.limit,
-        language=args.lang,
-        global_ranking=args.global_rank,
-        use_cache=False,
-    )
-    if result.global_ranking:
-        _print_global(result, out, query, len(paths))
-    else:
-        _print_grouped(result, out, query)
-    return 0
-
-
-def _print_global(result: MultiSearchOpResult, out: Printer, query: str, n_paths: int) -> None:
+def _print_multiple(found: MultiSearchOpResult, out: Printer, query: str) -> int:
     from mcp_codesearch.cli_format import Hit  # noqa: PLC0415
-    from mcp_codesearch.ops.models import OpError  # noqa: PLC0415
+    from mcp_codesearch.ops.reports import multiple_hits  # noqa: PLC0415
 
-    if len(result.skipped) == n_paths:
-        raise OpError("; ".join(f"{p}: {reason}" for p, reason in result.skipped), "index")
-    for path, reason in result.skipped:
-        out.note(f"skipped {path}: {reason}")
-    notes = {path: index.note for path, index in result.indexes.items() if index.note}
-    for path, note in notes.items():
-        out.note(f"{path}: {note}")
-    hits = [
-        Hit(
-            h.abs_source,
-            h.result,
-            {"rank": h.rank, "source": h.source, "rrf_score": round(h.rrf_score, 6)},
-        )
-        for h in result.hits
-    ]
-    if out.is_json:
-        out.json(
-            {
-                "query": query,
-                "global": True,
-                "index_notes": notes,
-                "results": [h.to_json() for h in hits],
-                "skipped": [{"path": p, "error": reason} for p, reason in result.skipped],
-            }
-        )
-    else:
-        out.hits(hits)
+    def by_codebase() -> None:
+        for section in found.sections:
+            if section.error is None:
+                out.heading(section.source)
+                out.hits([Hit(section.path, r) for r in section.results])
 
-
-def _print_grouped(result: MultiSearchOpResult, out: Printer, query: str) -> None:
-    from mcp_codesearch.ops import search as ops  # noqa: PLC0415
-    from mcp_codesearch.ops.models import OpError  # noqa: PLC0415
-
-    sections = result.sections
-    failed = [(s.path, s.error) for s in sections if s.error is not None]
-    if len(failed) == len(sections):
-        raise OpError(
-            "; ".join(f"{path}: {ops._first_line(error.message)}" for path, error in failed),
-            failed[0][1].code,
-        )
-    for s in sections:
-        if s.error is not None:
-            out.note(f"{s.path}: {s.error.message}")
-        elif s.index.note:
-            out.note(f"{s.path}: {s.index.note}")
-    if out.is_json:
-        out.json(
-            {
-                "query": query,
-                "global": False,
-                "sections": [
-                    {
-                        "path": s.path,
-                        "root": s.abs_path,
-                        "index_note": s.index.note or None,
-                        "error": s.error.message if s.error else None,
-                        "results": [h.to_json() for h in _hits(s.abs_path, s.results)],
-                    }
-                    for s in sections
-                ],
-            }
-        )
-        return
-    for s in sections:
-        if s.error is None:
-            out.heading(s.path)
-            out.hits(_hits(s.abs_path, s.results))
-
-
-async def _search_changed(
-    args: argparse.Namespace, out: Printer, query: str, path: str | None
-) -> int:
-    from mcp_codesearch.ops import search as ops  # noqa: PLC0415
-
-    result = await ops.run_search_changed(query, _target(path), since=args.since, limit=args.limit)
-    note = ""
-    if not result.changed_files:
-        note = f"no files changed since '{args.since}'"
-    elif not result.results:
-        note = ops.changed_no_match_message(result, "'codesearch index --force'")
-    out.note(result.index.note)
-    out.note(note)
-    hits = _hits(result.path, result.results)
-    if out.is_json:
-        out.json(
-            {
-                "query": query,
-                "path": result.path,
-                "since": args.since,
-                "changed_files": len(result.changed_files),
-                "index_note": result.index.note or None,
-                "note": " ".join(note.split()) or None,
-                "results": [h.to_json() for h in hits],
-            }
-        )
-    else:
-        out.hits(hits)
+    notes = [found.warning] if found.warning else []
+    for section in found.sections:
+        if section.error is not None:
+            notes.append(f"skipped {section.source}: {section.error.message}")
+        else:
+            notes += [f"{section.source}: {n}" for n in _notes(section) if n != section.warning]
+    out.found(
+        [Hit(root, result, extra) for root, result, extra in multiple_hits(found)],
+        truncated=found.truncated,
+        notes=notes,
+        render=None if found.global_ranking else by_codebase,
+        query=query,
+        skipped=[{"path": source, "error": error.message} for source, error in found.failed],
+    )
     return 0
 
 
@@ -516,16 +501,16 @@ def _read_snippet(args: argparse.Namespace) -> str:
 
     if args.file:
         if args.code is not None:
-            raise OpError("give either a snippet or -F FILE, not both", "validation")
+            raise OpError("give either a snippet or -F FILE, not both", "invalid_input")
         try:
             return Path(args.file).read_text(encoding="utf-8")
         except (OSError, UnicodeDecodeError) as e:
-            raise OpError(f"cannot read {args.file}: {e}", "validation") from e
+            raise OpError(f"cannot read {args.file}: {e}", "invalid_input") from e
     if args.code is not None and args.code != "-":
         return str(args.code)
     if args.code == "-" or not sys.stdin.isatty():
         return sys.stdin.read()
-    raise OpError("give a snippet, -F FILE, or pipe code on stdin", "validation")
+    raise OpError("give a snippet, -F FILE, or pipe code on stdin", "invalid_input")
 
 
 async def _cmd_similar(args: argparse.Namespace, out: Printer) -> int:
@@ -533,28 +518,12 @@ async def _cmd_similar(args: argparse.Namespace, out: Printer) -> int:
 
     result = await ops.run_find_similar(
         args.snippet,
-        _target(args.path),
+        args.path,
         limit=args.limit,
         language=args.lang,
         exclude_self=not args.include_self,
     )
-    out.note(result.index.note)
-    out.note(result.fallback_warning)
-    hits = _hits(result.path, result.results)
-    if out.is_json:
-        out.json(
-            {
-                "path": result.path,
-                "index_note": result.index.note or None,
-                "warning": result.fallback_warning or None,
-                "results": [h.to_json() for h in hits],
-            }
-        )
-    else:
-        out.hits(hits)
-    if not hits:
-        out.note("no results")
-    return 0
+    return _print_found(out, result, empty="no results")
 
 
 async def _cmd_refs(args: argparse.Namespace, out: Printer) -> int:
@@ -562,42 +531,19 @@ async def _cmd_refs(args: argparse.Namespace, out: Printer) -> int:
 
     result = await ops.run_find_references(
         args.symbol,
-        _target(args.path),
+        args.path,
         limit=args.limit,
         include_definition=args.include_definition,
     )
-    out.note(result.index.note)
-    hits = _hits(result.path, result.results)
-    if out.is_json:
-        out.json(
-            {
-                "symbol": result.symbol,
-                "path": result.path,
-                "index_note": result.index.note or None,
-                "results": [h.to_json() for h in hits],
-            }
-        )
-    else:
-        out.hits(hits)
-    if not hits:
-        out.note(f"no references found for '{result.symbol}'")
-    return 0
-
-
-def _target(explicit: str | None) -> str:
-    """Resolve an optional ``-p`` path, rejecting an empty one."""
-    from mcp_codesearch.ops.models import OpError  # noqa: PLC0415
-
-    if explicit is not None and not explicit.strip():
-        raise OpError("path cannot be empty", "validation")
-    return resolve_target_path(explicit)
+    empty = f"no references found for {result.symbol!r}"
+    return _print_found(out, result, empty=empty, symbol=result.symbol)
 
 
 async def _cmd_status(args: argparse.Namespace, out: Printer) -> int:
     from mcp_codesearch.ops import indexing as ops  # noqa: PLC0415
     from mcp_codesearch.ops.reports import format_status  # noqa: PLC0415
 
-    status = await ops.run_index_status(_target(args.path))
+    status = await ops.run_index_status(args.path)
     out.emit(status, lambda: format_status(status, "Run 'codesearch index' to index it."))
     return 0
 
@@ -607,27 +553,20 @@ async def _cmd_index(args: argparse.Namespace, out: Printer) -> int:
     from mcp_codesearch.ops.models import IndexInfo, OpError  # noqa: PLC0415
 
     if not args.dry_run and (args.show_files or args.limit is not None):
-        raise OpError("--show-files and --limit require --dry-run", "validation")
+        raise OpError("--show-files and --limit require --dry-run", "invalid_input")
     if not args.repair_vocab and (args.apply or args.full):
-        raise OpError("--apply and --full require --repair-vocab", "validation")
+        raise OpError("--apply and --full require --repair-vocab", "invalid_input")
     if args.repair_vocab:
         if args.path is not None:
-            raise OpError("--repair-vocab is global and does not accept -p", "validation")
+            raise OpError("--repair-vocab is global and does not accept -p", "invalid_input")
         return await _repair_vocab(args, out)
     if args.dry_run:
         return await _preview_index(args, out)
 
-    result = await ops.run_index(_target(args.path), force=args.force)
+    result = await ops.run_index(args.path, force=args.force)
     if out.is_json:
-        out.json(
-            {
-                "path": result.path,
-                "force": result.force,
-                "files_indexed": result.files_indexed,
-                "chunks_indexed": result.chunks_indexed,
-                "stats": result.stats.model_dump() if result.stats else None,
-            }
-        )
+        stats = result.stats.model_dump() if result.stats else None
+        emit_json({**vars(result), "stats": stats})
         return 0
     info = IndexInfo(result.files_indexed, result.chunks_indexed, result.stats)
     if result.force:
@@ -647,20 +586,20 @@ async def _preview_index(args: argparse.Namespace, out: Printer) -> int:
     from mcp_codesearch.ops import indexing as ops  # noqa: PLC0415
     from mcp_codesearch.ops.reports import format_preview  # noqa: PLC0415
 
-    result = await ops.run_preview_index(_target(args.path))
+    result = await ops.run_preview_index(args.path)
     limit = args.limit or 50
-    if out.is_json:
-        payload: dict[str, Any] = {
-            "path": result.path,
-            "total_files": result.total_files,
-            "total_bytes": result.total_bytes,
-            "languages": {lang: len(f) for lang, f in result.files_by_language.items()},
-        }
-        if args.show_files:
-            payload["files"] = result.all_files[:limit]
-        out.json(payload)
-    else:
-        out.text(format_preview(result, args.show_files, limit))
+    payload: dict[str, Any] = {
+        "path": result.path,
+        "total_files": result.total_files,
+        "total_bytes": result.total_bytes,
+        "languages": {lang: len(f) for lang, f in result.files_by_language.items()},
+    }
+    if args.show_files:
+        truncated = result.total_files > limit
+        payload = make_list_envelope(result.all_files[:limit], truncated=truncated, **payload)
+        if truncated and not out.quiet:
+            warn_truncated(limit, "files", hint="use -n for more")
+    out.emit(payload, lambda: format_preview(result, args.show_files, limit))
     return 0
 
 
@@ -668,53 +607,39 @@ async def _collections_list(args: argparse.Namespace, out: Printer) -> int:
     from mcp_codesearch.ops import collections as ops  # noqa: PLC0415
     from mcp_codesearch.ops.reports import format_collections  # noqa: PLC0415
 
-    listing = await ops.run_list_collections()
-    out.emit(listing, lambda: format_collections(listing, "'codesearch collections cleanup'"))
+    entries = await ops.run_list_collections()
+    out.emit(
+        make_list_envelope([vars(entry) for entry in entries]),
+        lambda: format_collections(entries, "'codesearch collections cleanup'"),
+    )
     return 0
 
 
 async def _collections_delete(args: argparse.Namespace, out: Printer) -> int:
     from mcp_codesearch.ops import collections as ops  # noqa: PLC0415
-    from mcp_codesearch.ops.models import OpError  # noqa: PLC0415
 
-    result = await ops.run_delete_collection(args.path or "", args.collection_id or "")
-    what = "collection" if result.by_id else "index for"
-    if not result.deleted:
-        raise OpError(f"no {what} {result.target}", "not_found")
+    path = args.path if args.path is not None else args.path_option
+    result = await ops.run_delete_collection(path, args.collection_id)
+    what = "collection" if result.by_id else "the index of"
     out.emit(result, lambda: f"Deleted {what} {result.target}")
     return 0
 
 
 async def _collections_cleanup(args: argparse.Namespace, out: Printer) -> int:
     from mcp_codesearch.ops import collections as ops  # noqa: PLC0415
-    from mcp_codesearch.ops.models import OpError  # noqa: PLC0415
     from mcp_codesearch.ops.reports import format_cleanup  # noqa: PLC0415
 
     result = await ops.run_cleanup_orphans(dry_run=not args.apply)
-    if result.failed:
-        raise OpError(
-            f"failed to delete {len(result.failed)} collection(s): "
-            + "; ".join(result.failed)
-            + f" (deleted {len(result.deleted)})",
-            "index",
-        )
     out.emit(result, lambda: format_cleanup(result, "Rerun with --apply to delete."))
     return 0
 
 
 async def _collections_retire(args: argparse.Namespace, out: Printer) -> int:
     from mcp_codesearch.ops import collections as ops  # noqa: PLC0415
-    from mcp_codesearch.ops.models import OpError  # noqa: PLC0415
     from mcp_codesearch.ops.reports import format_retire  # noqa: PLC0415
 
     dry_run = not args.apply
     result = await ops.run_retire_embedding_generation(args.fingerprint, dry_run=dry_run)
-    if not dry_run and not result["complete"]:
-        busy = ", ".join(result["skipped_collections"]) or "unknown"
-        raise OpError(
-            f"generation {args.fingerprint} is in use (busy: {busy}); nothing deleted",
-            "unavailable",
-        )
     out.emit(
         {"fingerprint": args.fingerprint, "dry_run": dry_run, **result},
         lambda: format_retire(result, args.fingerprint, dry_run, "Rerun with --apply to delete."),
@@ -736,17 +661,9 @@ async def _cmd_collections(args: argparse.Namespace, out: Printer) -> int:
 
 async def _repair_vocab(args: argparse.Namespace, out: Printer) -> int:
     from mcp_codesearch.ops import indexing as ops  # noqa: PLC0415
-    from mcp_codesearch.ops.models import OpError  # noqa: PLC0415
     from mcp_codesearch.ops.reports import format_vocab_report  # noqa: PLC0415
 
     stats = await ops.run_repair_vocabulary(repair=args.apply, full=args.full)
-    if stats.failures:
-        action = "repair" if args.apply else "audit"
-        raise OpError(
-            f"vocabulary {action} had {len(stats.failures)} failure(s): "
-            + "; ".join(stats.failures),
-            "index",
-        )
     out.emit(
         {"repair": args.apply, "full": args.full, **stats.model_dump()},
         lambda: format_vocab_report(stats, args.apply),
@@ -769,13 +686,6 @@ _HANDLERS: dict[str, Handler] = {
 # --------------------------------------------------------------------------- #
 
 
-def _error(message: str) -> None:
-    """Write a failure to stderr: one prefixed line, details indented below it."""
-    first, *rest = message.strip().splitlines() or ["unknown error"]
-    details = [f"  {line.strip()}" for line in rest if line.strip()]
-    sys.stderr.write("\n".join([f"codesearch: error: {first}", *details]) + "\n")
-
-
 def read_skill() -> tuple[str, str]:
     """Return the bundled SKILL.md as ``(text, location)``."""
     from importlib.resources import files  # noqa: PLC0415
@@ -794,13 +704,17 @@ def _print_skill(show_path: bool) -> int:
     return 0
 
 
-def _run_mcp() -> int:
+def _run_mcp(json_mode: bool) -> int:
     try:
         from mcp_codesearch.server import main as server_main  # noqa: PLC0415
     except ModuleNotFoundError as e:
         if (e.name or "").split(".")[0] != "mcp":
             raise
-        _error("the MCP server needs the 'mcp' package; install it with: pip install mcp")
+        emit_error(
+            "internal_error",
+            "the MCP server needs the 'mcp' package; install it with: pip install mcp",
+            json_mode=json_mode,
+        )
         return 2
     server_main()
     return 0
@@ -822,19 +736,8 @@ def _configure_logging(verbose: int, quiet: bool) -> None:
 
 async def _execute(handler: Handler, args: argparse.Namespace, out: Printer) -> int:
     """Run one handler in the event loop and release backend resources after."""
-    from mcp_codesearch.ops.models import OpError  # noqa: PLC0415
-
     try:
         return await handler(args, out)
-    except OpError as e:
-        _error(e.message)
-        return e.exit_code
-    except Exception as e:
-        import logging  # noqa: PLC0415
-
-        logging.getLogger(__name__).debug("command failed", exc_info=True)
-        _error(f"{type(e).__name__}: {e}" if str(e) else type(e).__name__)
-        return 1
     finally:
         singletons = sys.modules.get("mcp_codesearch.singletons")
         if singletons is not None:
@@ -843,34 +746,46 @@ async def _execute(handler: Handler, args: argparse.Namespace, out: Printer) -> 
 
 def main(argv: Sequence[str] | None = None) -> int:
     """Run the ``codesearch`` command line and return its exit status."""
-    raw = list(sys.argv[1:] if argv is None else argv)
-    if not raw:
-        sys.stderr.write(_SHORT_USAGE)
+    return run_cli(lambda: _main(sys.argv[1:] if argv is None else argv))
+
+
+def _main(argv: Sequence[str]) -> int:
+    routed = route_argv(argv)
+    json_mode = _wants_json(routed)
+    if command := _mistyped_command(argv):
+        word = _partition(argv)[1][0]
+        emit_error(
+            "invalid_input",
+            f"unknown command {word!r}, did you mean {command!r}? "
+            f"To search for the word, run: codesearch -- {word}",
+            json_mode=json_mode,
+        )
         return 2
     try:
-        args = build_parser().parse_args(route_argv(raw))
+        args = build_parser(json_errors=json_mode).parse_args(routed)
     except SystemExit as e:  # --help, --version, and usage errors
         return e.code if isinstance(e.code, int) else 2
 
     if args.command is None:
-        sys.stderr.write(_SHORT_USAGE)
+        if json_mode:
+            emit_error("invalid_input", "give a query or a command", json_mode=True)
+        else:
+            sys.stderr.write(_SHORT_USAGE)
         return 2
-    if args.command in ("skill", "mcp"):  # no backend, no event loop
-        return _print_skill(args.show_path) if args.command == "skill" else _run_mcp()
+    if args.command == "skill":  # no backend, no event loop
+        return _print_skill(args.show_path)
+    if args.command == "mcp":
+        return _run_mcp(json_mode)
 
     args.verbose += getattr(args, "verbose_1", 0) + getattr(args, "verbose_2", 0)
-    try:
-        return _run_backend_command(args)
-    except KeyboardInterrupt:
-        sys.stderr.write("interrupted\n")
-        return 130
+    return _run_backend_command(args)
 
 
 def _run_backend_command(args: argparse.Namespace) -> int:
     import asyncio  # noqa: PLC0415
+    import logging  # noqa: PLC0415
 
     from mcp_codesearch.cli_format import Printer, use_color  # noqa: PLC0415
-    from mcp_codesearch.ops.models import OpError  # noqa: PLC0415
 
     _configure_logging(args.verbose, args.quiet)
     fmt = getattr(args, "format", None) or "text"
@@ -880,15 +795,21 @@ def _run_backend_command(args: argparse.Namespace) -> int:
         color=use_color(args.no_color, sys.stdout),
         files_only=getattr(args, "files", False),
     )
-    if args.command == "similar":
-        # Read stdin before the event loop starts: a blocking read inside
-        # asyncio.run() would hold off the first Ctrl-C until EOF.
-        try:
+    try:
+        if args.command == "similar":
+            # Read stdin before the event loop starts: a blocking read inside
+            # asyncio.run() would hold off the first Ctrl-C until EOF.
             args.snippet = _read_snippet(args)
-        except OpError as e:
-            _error(e.message)
-            return e.exit_code
-    return asyncio.run(_execute(_HANDLERS[args.command], args, out))
+        return asyncio.run(_execute(_HANDLERS[args.command], args, out))
+    except BrokenPipeError:  # whoever read stdout is satisfied
+        raise
+    except Exception as e:
+        from mcp_codesearch.ops._common import as_op_error  # noqa: PLC0415
+
+        logging.getLogger(__name__).debug("command failed", exc_info=True)
+        error = as_op_error(e)
+        emit_error(error.code, error.message, json_mode=out.is_json)
+        return error.exit_code
 
 
 if __name__ == "__main__":

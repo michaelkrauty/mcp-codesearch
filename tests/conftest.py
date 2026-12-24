@@ -1,6 +1,7 @@
 """Shared pytest fixtures for mcp-codesearch tests."""
 
 import atexit
+import json
 import os
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -18,6 +19,9 @@ for variable, directory in (
 os.environ["VECTOR_EMBEDDING_CONFIG"] = ""  # Never read the host's embedding.toml
 os.environ.setdefault("VECTOR_EMBEDDING_URL", "http://127.0.0.1:1")
 os.environ.setdefault("VECTOR_QDRANT_URL", "http://127.0.0.1:1")
+# Simulated outages must fail at once instead of being retried for up to ten minutes.
+for role in ("DOCUMENT", "QUERY"):
+    os.environ[f"VECTOR_EMBEDDING_{role}_RETRY_TIMEOUT_SECONDS"] = "0"
 
 # Settings read the environment once, at import, and an unset embedding
 # dimension leaves collection creation raising "embedding_dim not yet
@@ -74,7 +78,25 @@ os.environ.setdefault(
 )
 
 import pytest  # noqa: E402 - must follow the environment default above
+from vector_core import settings as vector_core_settings  # noqa: E402
 from vector_core.settings import clear_service_settings_cache  # noqa: E402
+
+# The default settings are read on first use and then kept. Read them now, or the first
+# test to use them would keep the environment it had changed for itself.
+_ = vector_core_settings.qdrant_url
+
+
+@pytest.fixture
+def tool_error():
+    """Unpack the error an MCP tool returned as ``(code, message)``."""
+
+    def unpack(result):
+        assert result.is_error is True
+        error = result.structured_content["error"]
+        assert json.loads(result.content[0].text) == {"error": error}
+        return error["code"], error["message"]
+
+    return unpack
 
 
 @pytest.fixture(autouse=True)

@@ -604,7 +604,7 @@ wheels = [
 
 [[package]]
 name = "mcp-codesearch"
-version = "2.0.0"
+version = "3.0.0"
 source = { editable = "." }
 dependencies = [
     { name = "mcp" },
@@ -639,8 +639,8 @@ requires-dist = [
     { name = "pydantic-settings", specifier = "~=2.0" },
     { name = "qdrant-client", specifier = "~=1.16.0" },
     { name = "tree-sitter-language-pack", specifier = ">=0.13.0,<1" },
-    { name = "vector-core", git = "https://github.com/michaelkrauty/vector-core?tag=v1.14.0" },
-    { name = "vector-core", extras = ["tokenizer"], marker = "extra == 'tokenizer'", git = "https://github.com/michaelkrauty/vector-core?tag=v1.14.0" },
+    { name = "vector-core", git = "https://github.com/michaelkrauty/vector-core?tag=v2.0.0" },
+    { name = "vector-core", extras = ["tokenizer"], marker = "extra == 'tokenizer'", git = "https://github.com/michaelkrauty/vector-core?tag=v2.0.0" },
 ]
 provides-extras = ["tokenizer"]
 
@@ -1562,8 +1562,8 @@ wheels = [
 
 [[package]]
 name = "vector-core"
-version = "1.14.0"
-source = { git = "https://github.com/michaelkrauty/vector-core?tag=v1.14.0#22bb13103c70a0b25a733a7f8dd8a8c3af7d8333" }
+version = "2.0.0"
+source = { git = "https://github.com/michaelkrauty/vector-core?tag=v2.0.0#7648ef88b57aa2c8fd4f3da290a78d9688592104" }
 dependencies = [
     { name = "httpx" },
     { name = "pathspec" },

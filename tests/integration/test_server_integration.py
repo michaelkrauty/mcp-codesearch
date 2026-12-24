@@ -17,25 +17,19 @@ from mcp_codesearch.server import (
 )
 from mcp_codesearch.storage.qdrant import collection_name
 
-
-def is_error_result(result) -> bool:
-    """Check if result is an error response (string or dict)."""
-    if isinstance(result, dict):
-        return "error_code" in result
-    return isinstance(result, str) and "error" in result.lower()
+from .conftest import error_contains, is_error_result, requires_full_stack
 
 
-def error_contains(result, text: str) -> bool:
-    """Check if error message contains text (handles string or dict)."""
-    text_lower = text.lower()
-    if isinstance(result, dict):
-        msg = result.get("message", "").lower()
-        code = result.get("error_code", "").lower()
-        return text_lower in msg or text_lower in code
-    return text_lower in str(result).lower()
+def commit_all(repo: Path) -> None:
+    """Commit everything in a directory, making it a repository first."""
+    identity = ("-c", "user.name=Test", "-c", "user.email=tester")
+    for args in (["init"], ["add", "."], ["commit", "-m", "change", "--allow-empty"]):
+        subprocess.run(["git", *identity, *args], cwd=repo, check=True, capture_output=True)
 
 
-from .conftest import requires_full_stack  # noqa: E402 - re-exported for this module
+def hits(result: str) -> list[dict]:
+    """The results in the JSON output of a search."""
+    return json.loads(result)["results"]
 
 
 @requires_full_stack
@@ -50,8 +44,7 @@ class TestCodeSearchIntegration:
             limit=5,
         )
 
-        # Should have indexed
-        assert "[Indexed" in result or "main" in result.lower()
+        assert "[indexed" in result and "main" in result
 
     async def test_code_search_file_mode(self, temp_codebase):
         """Code search in file mode."""
@@ -91,15 +84,38 @@ class TestCodeSearchIntegration:
         assert "Error" not in result
 
     async def test_code_search_path_prefix(self, temp_codebase):
-        """Code search with path prefix filter."""
-        result = await code_search(
-            query="main",
-            path=str(temp_codebase),
-            path_prefix="src/",
-            limit=5,
-        )
+        """A prefix is a directory, not the words it consists of."""
+        for path in ("src/api/a.py", "api/src/b.py", "src/apis/c.py", "lib/src/api/d.py"):
+            file = temp_codebase / path
+            file.parent.mkdir(parents=True, exist_ok=True)
+            file.write_text("def main():\n    return 1\n")
 
-        assert "Error" not in result
+        for prefix in ("src/api", "./src/api/", str(temp_codebase / "src" / "api")):
+            result = await code_search(
+                query="main", path=str(temp_codebase), path_prefix=prefix, output_format="json"
+            )
+            assert {hit["path"] for hit in hits(result)} == {"src/api/a.py"}, prefix
+
+    async def test_code_search_in_subdirectory(self, temp_codebase):
+        """A subdirectory of an indexed codebase needs no index of its own."""
+        await code_search(query="main", path=str(temp_codebase))
+        result = await code_search(
+            query="main", path=str(temp_codebase / "tests"), output_format="json"
+        )
+        assert json.loads(result)["path"] == str(temp_codebase)
+        assert {hit["path"] for hit in hits(result)} == {"tests/test_main.py"}
+
+    async def test_code_search_puts_a_definition_first(self, temp_codebase):
+        """An identifier finds its definition before the files that only use it."""
+        for i in range(12):
+            user = f"def use{i}():\n    return retryBudget({i})\n"
+            (temp_codebase / f"user{i}.py").write_text(user)
+        (temp_codebase / "zz.py").write_text("def retryBudget(n):\n    return n\n")
+        result = await code_search(
+            query="retryBudget", path=str(temp_codebase), output_format="json"
+        )
+        assert (hits(result)[0]["path"], hits(result)[0]["name"]) == ("zz.py", "retryBudget")
+        assert hits(result)[0]["score"] == 1.0
 
     async def test_code_search_exclude_paths(self, temp_codebase):
         """Code search with path exclusion."""
@@ -121,8 +137,8 @@ class TestCodeSearchIntegration:
             limit=5,
         )
 
-        # Should contain JSON-like structure or be valid JSON
-        assert "Error" not in result or "[" in result or "{" in result
+        # Valid even though this search has just built the index and says so
+        assert any("indexed" in note for note in json.loads(result)["notes"])
 
     async def test_code_search_markdown_format(self, temp_codebase):
         """Code search with markdown output."""
@@ -163,7 +179,7 @@ class TestCodeSearchIntegration:
         )
 
         # Second should not show indexing message
-        assert "[Indexed" not in result2 or result1 == result2
+        assert "[indexed" in result1 and "[indexed" not in result2
 
 
 @requires_full_stack
@@ -232,8 +248,7 @@ class TestSearchMultipleIntegration:
             limit=3,
         )
 
-        # Should have sections for both
-        assert "===" in result  # Section headers
+        assert result.count("===") >= 4  # a heading for each
 
 
 @requires_full_stack
@@ -298,19 +313,20 @@ class TestSearchChangedIntegration:
     """Integration tests for code_search with since."""
     async def test_search_changed(self, temp_codebase):
         """Search in changed files."""
-        # First index
-        await code_search(query="test", path=str(temp_codebase))
+        commit_all(temp_codebase)
+        (temp_codebase / "src" / "main.py").write_text("def main():\n    return 'changed'\n")
+        commit_all(temp_codebase)
+        (temp_codebase / "größe.py").write_text("def size():\n    return 'untracked'\n")
 
-        # Search changed (might not find anything if no git history)
-        result = await code_search(
-            query="function",
-            path=str(temp_codebase),
-            since="HEAD~5",
-            limit=5,
-        )
-
-        # Should handle gracefully (might not be a git repo) - could return string or error dict
-        assert isinstance(result, (str, dict))
+        for since, expected in (
+            ("HEAD^", {"src/main.py", "größe.py"}),
+            ("HEAD", {"größe.py"}),
+            ("1.hour.ago", {"src/main.py", "src/utils.ts", "tests/test_main.py", "größe.py"}),
+        ):
+            result = await code_search(
+                query="function", path=str(temp_codebase), since=since, output_format="json"
+            )
+            assert {hit["path"] for hit in hits(result)} == expected, since
 
 
 @requires_full_stack
@@ -322,7 +338,7 @@ class TestDeleteCollectionIntegration:
         await code_search(query="test", path=str(temp_codebase))
 
         # Delete
-        result = await manage_collections(action="delete", path=str(temp_codebase))
+        result = await manage_collections(action="delete", dry_run=False, path=str(temp_codebase))
 
         assert "Deleted" in result or "deleted" in result
 
@@ -340,51 +356,21 @@ class TestSearchChangedEdgeCases:
     """Edge case tests for code_search with since."""
     async def test_search_changed_in_git_repo(self, temp_codebase):
         """Search in git repo with history."""
-        # Initialize git repo
-        subprocess.run(["git", "init"], cwd=temp_codebase, check=True, capture_output=True)
-        subprocess.run(
-            ["git", "config", "user.email", "tester"],
-            cwd=temp_codebase, check=True, capture_output=True,
-        )
-        subprocess.run(
-            ["git", "config", "user.name", "Test"],
-            cwd=temp_codebase, check=True, capture_output=True,
-        )
-        subprocess.run(["git", "add", "."], cwd=temp_codebase, check=True, capture_output=True)
-        subprocess.run(
-            ["git", "commit", "-m", "initial"],
-            cwd=temp_codebase, check=True, capture_output=True,
-        )
+        commit_all(temp_codebase)
 
-        # Search in changed files
         result = await code_search(
             query="main",
             path=str(temp_codebase),
-            since="HEAD~1",
+            since="HEAD",
             limit=5,
         )
 
-        assert isinstance(result, str)
+        assert "No files changed" in result
 
     async def test_search_changed_invalid_revision(self, temp_codebase):
-        """Search with invalid revision falls back to searching all files."""
-        # Initialize git repo
-        subprocess.run(["git", "init"], cwd=temp_codebase, check=True, capture_output=True)
-        subprocess.run(
-            ["git", "config", "user.email", "tester"],
-            cwd=temp_codebase, check=True, capture_output=True,
-        )
-        subprocess.run(
-            ["git", "config", "user.name", "Test"],
-            cwd=temp_codebase, check=True, capture_output=True,
-        )
-        subprocess.run(["git", "add", "."], cwd=temp_codebase, check=True, capture_output=True)
-        subprocess.run(
-            ["git", "commit", "-m", "initial"],
-            cwd=temp_codebase, check=True, capture_output=True,
-        )
+        """An unknown revision is an error, not a search of everything."""
+        commit_all(temp_codebase)
 
-        # Search with invalid revision - function falls back to searching all indexed files
         result = await code_search(
             query="test",
             path=str(temp_codebase),
@@ -392,8 +378,8 @@ class TestSearchChangedEdgeCases:
             limit=5,
         )
 
-        # Function returns results or error gracefully - either is acceptable behavior
-        assert isinstance(result, str)
+        assert is_error_result(result)
+        assert error_contains(result, "unknown revision")
 
     async def test_search_changed_not_a_repo(self, tmp_path):
         """Search in non-git directory returns error."""
@@ -406,7 +392,8 @@ class TestSearchChangedEdgeCases:
             since="HEAD~1",
         )
 
-        assert is_error_result(result) or error_contains(result, "not a git repository")
+        assert is_error_result(result)
+        assert error_contains(result, "not a git repository")
 
 
 @requires_full_stack
@@ -420,7 +407,7 @@ class TestCleanupOrphansIntegration:
             result = await manage_collections(action="cleanup", dry_run=False)
             assert "No orphaned collections found" in result
         finally:
-            await manage_collections(action="delete", path=str(temp_codebase))
+            await manage_collections(action="delete", dry_run=False, path=str(temp_codebase))
 
 
 @requires_full_stack
@@ -438,20 +425,14 @@ class TestOutputFormatsIntegration:
 
     async def test_code_search_json_format_structure(self, temp_codebase):
         """Code search with JSON format returns valid structure."""
-        result = await code_search(
-            query="main",
-            path=str(temp_codebase),
-            output_format="json",
-            limit=5,
-        )
-
-        # Should be valid JSON or error message
-        if "[Indexed" not in result and "Error" not in result:
-            try:
-                parsed = json.loads(result)
-                assert isinstance(parsed, (list, dict))
-            except json.JSONDecodeError:
-                pass  # May have extra text
+        for limit in (1, 100):
+            result = await code_search(
+                query="main", path=str(temp_codebase), output_format="json", limit=limit
+            )
+            envelope = json.loads(result)
+            assert envelope["path"] == str(temp_codebase)
+            assert envelope["truncated"] is (limit == 1)
+            assert envelope["results"][0]["path"] == "src/main.py"
 
     async def test_code_search_markdown_format(self, temp_codebase):
         """Code search with markdown format."""
@@ -468,9 +449,12 @@ class TestOutputFormatsIntegration:
 class TestDeleteCollectionEdgeCases:
     """Edge case tests for delete_collection."""
     async def test_delete_nonexistent_collection(self, tmp_path):
-        """Deleting nonexistent collection returns appropriate message."""
-        result = await manage_collections(action="delete", path=str(tmp_path / "nonexistent"))
-        assert isinstance(result, str)
+        """Deleting nonexistent collection returns an error."""
+        result = await manage_collections(
+            action="delete", dry_run=False, path=str(tmp_path / "nonexistent")
+        )
+        assert is_error_result(result)
+        assert error_contains(result, "no index found")
 
     async def test_delete_by_collection_id(self, temp_codebase):
         """Delete collection by collection_id."""
@@ -480,9 +464,13 @@ class TestDeleteCollectionEdgeCases:
         # Get collection name
         col_name = collection_name(str(temp_codebase.resolve()))
 
-        # Delete by collection_id
-        result = await manage_collections(action="delete", collection_id=col_name)
-        assert isinstance(result, str)
+        # Only a preview, unless told otherwise
+        assert "would delete" in await manage_collections(action="delete", collection_id=col_name)
+        for expected in ("Deleted", "no index found"):
+            result = await manage_collections(
+                action="delete", dry_run=False, collection_id=col_name
+            )
+            assert error_contains(result, expected)
 
 
 @requires_full_stack
@@ -527,8 +515,8 @@ class TestSearchMultipleErrorHandling:
         )
 
         # Function validates paths upfront - returns error for invalid paths
-        assert isinstance(result, (str, dict))
-        assert is_error_result(result) or error_contains(result, "does not exist")
+        assert is_error_result(result)
+        assert error_contains(result, "does not exist")
 
     async def test_search_multiple_no_results(self, temp_codebase, tmp_path):
         """search_multiple when no results found."""
@@ -550,35 +538,18 @@ class TestSearchChangedMoreEdgeCases:
     """More edge cases for search_changed."""
     async def test_search_changed_no_matches_in_changed_files(self, temp_codebase):
         """search_changed finds no matches in changed files."""
-        # Initialize git repo
-        subprocess.run(["git", "init"], cwd=temp_codebase, check=True, capture_output=True)
-        subprocess.run(
-            ["git", "config", "user.email", "tester"],
-            cwd=temp_codebase, check=True, capture_output=True,
-        )
-        subprocess.run(
-            ["git", "config", "user.name", "Test"],
-            cwd=temp_codebase, check=True, capture_output=True,
-        )
-        subprocess.run(["git", "add", "."], cwd=temp_codebase, check=True, capture_output=True)
-        subprocess.run(
-            ["git", "commit", "-m", "initial"],
-            cwd=temp_codebase, check=True, capture_output=True,
-        )
+        commit_all(temp_codebase)
 
-        # Index the codebase
-        await code_search(query="test", path=str(temp_codebase))
+        (temp_codebase / "new.py").write_text("def new(): pass")
 
-        # Search for something that won't match in changed files
         result = await code_search(
-            query="xyzzy_absolutely_nonexistent_12345",
+            query='"xyzzy absolutely nonexistent"',
             path=str(temp_codebase),
-            since="HEAD~1",
+            since="HEAD",
             limit=5,
         )
 
-        # May find no changed files or no matches in changed files
-        assert isinstance(result, str)
+        assert "No matches in the 1 files changed" in result
 
 
 @requires_full_stack

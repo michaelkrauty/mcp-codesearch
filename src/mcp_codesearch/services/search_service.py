@@ -1,6 +1,6 @@
 """Search service for mcp-codesearch.
 
-Handles search orchestration, caching, and result formatting.
+Handles search orchestration and caching.
 The actual search algorithm is in mcp_codesearch.search.query.
 """
 
@@ -14,10 +14,9 @@ from typing import TYPE_CHECKING, Literal
 
 from vector_core import CacheConfig, TTLCache
 
-from mcp_codesearch.search.preprocess import preprocess_query
+from mcp_codesearch.search.preprocess import infer_language
 from mcp_codesearch.search.query import (
     DenseQueryPreparation,
-    format_results,
     prepare_dense_query,
     prepare_sparse_query,
     search_codebase,
@@ -27,9 +26,8 @@ from mcp_codesearch.settings import settings
 if TYPE_CHECKING:
     from vector_core import EmbeddingClient, GlobalVocabulary, SparseVector
 
-    from mcp_codesearch.search.query import SearchResult
     from mcp_codesearch.services.indexing_service import IndexingService
-    from mcp_codesearch.storage.qdrant import QdrantStorage
+    from mcp_codesearch.storage.qdrant import QdrantStorage, SearchResult
 
 logger = logging.getLogger(__name__)
 
@@ -45,35 +43,17 @@ class SearchQuery:
     language: str | None = None
     path_prefix: str | None = None
     exclude_paths: list[str] | None = None
-    output_format: Literal["text", "json", "markdown"] = "text"
 
 
 @dataclass
 class SearchResponse:
     """Response from a search operation."""
 
-    # Formatted results
-    formatted_output: str
-
-    # Metadata
-    was_cached: bool = False
-    index_message: str = ""
-    language_hint: str = ""
+    results: list[SearchResult] = field(default_factory=list)
+    truncated: bool = False  # more was found than the limit admits
+    warning: str = ""  # why these are keyword matches only
     inferred_language: str | None = None  # language the query suggests, if unfiltered
-    results_count: int = 0
-
-    # Raw results (optional, for programmatic access)
-    raw_results: list[SearchResult] = field(default_factory=list)
-
-    def to_output(self) -> str:
-        """Build the complete output string."""
-        parts = []
-        if self.index_message:
-            parts.append(self.index_message)
-        if self.language_hint:
-            parts.append(self.language_hint)
-        parts.append(self.formatted_output)
-        return "".join(parts)
+    was_cached: bool = False
 
 
 class SearchService:
@@ -115,10 +95,11 @@ class SearchService:
                 ttl_seconds=settings.search_cache_ttl_seconds,
                 eviction_ratio=settings.search_cache_eviction_ratio,
             )
-        self._cache: TTLCache[str] = TTLCache(cache_config)
+        # Results and whether they are truncated. Readers must not modify them.
+        self._cache: TTLCache[tuple[list[SearchResult], bool]] = TTLCache(cache_config)
 
     @property
-    def cache(self) -> TTLCache[str]:
+    def cache(self) -> TTLCache[tuple[list[SearchResult], bool]]:
         """Expose cache for testing/inspection."""
         return self._cache
 
@@ -134,7 +115,7 @@ class SearchService:
             skip_cache: If True, bypass cache check (e.g., after indexing)
 
         Returns:
-            SearchResponse with formatted results and metadata
+            SearchResponse with results and metadata
         """
         abs_path = str(Path(query.path).resolve())
         col_name = self._storage.collection_name(abs_path)
@@ -145,7 +126,7 @@ class SearchService:
                 abs_path,
                 0,
                 skip_cache,
-                dense_preparation=None,
+                dense_preparation=await prepare_dense_query(query.query, self._embedder),
             )
 
         if not skip_cache:
@@ -182,15 +163,15 @@ class SearchService:
         abs_path: str,
         generation: int,
     ) -> SearchResponse | None:
-        cached_result = self._cache.get(self._cache_key(query, abs_path, generation))
-        if cached_result is None:
+        cached = self._cache.get(self._cache_key(query, abs_path, generation))
+        if cached is None:
             return None
-        inferred = self._infer_language(query.query, query.language)
+        results, truncated = cached
         return SearchResponse(
-            formatted_output=cached_result,
+            results=list(results),
+            truncated=truncated,
+            inferred_language=self._infer_language(query.query, query.language),
             was_cached=True,
-            language_hint=self._language_hint(inferred),
-            inferred_language=inferred,
         )
 
     async def _search_consistent(
@@ -199,51 +180,42 @@ class SearchService:
         abs_path: str,
         generation: int,
         skip_cache: bool,
-        dense_preparation: DenseQueryPreparation | None,
+        dense_preparation: DenseQueryPreparation,
         sparse_preparation: SparseVector | None = None,
     ) -> SearchResponse:
         """Search and publish a cache entry under one shared index generation."""
 
         # Check cache first (unless skip_cache is True)
-        cache_key = self._cache_key(query, abs_path, generation)
         if not skip_cache:
             cached = self._cached_response(query, abs_path, generation)
             if cached is not None:
                 return cached
 
-        # Execute search
-        async def execute_search() -> list[SearchResult]:
-            return await search_codebase(
-                query=query.query,
-                codebase_path=abs_path,
-                storage=self._storage,
-                embedder=self._embedder,
-                global_vocab=self._global_vocab,
-                mode=query.mode,
-                language=query.language,
-                limit=query.limit,
-                path_prefix=query.path_prefix,
-                exclude_paths=query.exclude_paths,
-                dense_preparation=dense_preparation,
-                sparse_preparation=sparse_preparation,
-            )
+        found = await search_codebase(
+            query=query.query,
+            codebase_path=abs_path,
+            storage=self._storage,
+            embedder=self._embedder,
+            global_vocab=self._global_vocab,
+            mode=query.mode,
+            language=query.language,
+            limit=query.limit + 1,  # to know whether there are more
+            path_prefix=query.path_prefix,
+            exclude_paths=query.exclude_paths,
+            dense_preparation=dense_preparation,
+            sparse_preparation=sparse_preparation,
+        )
+        results, truncated = found[: query.limit], len(found) > query.limit
 
-        results = await execute_search()
+        # Keyword matches stand in for an outage, which the next search may find over.
+        if not dense_preparation.degraded_reason:
+            self._cache.set(self._cache_key(query, abs_path, generation), (results, truncated))
 
-        # Format results
-        formatted = format_results(results, output_format=query.output_format)
-
-        # Cache the result
-        self._cache.set(cache_key, formatted)
-
-        inferred = self._infer_language(query.query, query.language)
         return SearchResponse(
-            formatted_output=formatted,
-            was_cached=False,
-            language_hint=self._language_hint(inferred),
-            inferred_language=inferred,
-            results_count=len(results),
-            raw_results=results,
+            results=list(results),
+            truncated=truncated,
+            warning=dense_preparation.warning,
+            inferred_language=self._infer_language(query.query, query.language),
         )
 
     def invalidate_cache(self, path: str) -> int:
@@ -282,7 +254,7 @@ class SearchService:
         exclude_str = "|".join(sorted(query.exclude_paths or []))
         key_parts = (
             f"{query.query}|{abs_path}|{query.mode}|"
-            f"{query.language or ''}|{query.limit}|{query.output_format}|"
+            f"{query.language or ''}|{query.limit}|"
             f"{query.path_prefix or ''}|{exclude_str}|generation={generation}|"
             f"embedding={self._storage.identity.fingerprint}"
         )
@@ -293,16 +265,4 @@ class SearchService:
     @staticmethod
     def _infer_language(query: str, language: str | None) -> str | None:
         """Language the query suggests; ``None`` when a filter is already set."""
-        if language:
-            return None
-        _, parsed = preprocess_query(query, expand=False)
-        return parsed.inferred_language
-
-    @staticmethod
-    def _language_hint(inferred: str | None) -> str:
-        if not inferred:
-            return ""
-        return (
-            f"[Tip: Query suggests {inferred} code. "
-            f"Add language={inferred!r} for targeted results.]\n\n"
-        )
+        return None if language else infer_language(query)

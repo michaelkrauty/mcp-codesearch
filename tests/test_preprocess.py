@@ -5,6 +5,7 @@ from mcp_codesearch.search.preprocess import (
     expand_camelcase,
     file_pattern_pushdown_tokens,
     infer_language,
+    parse_query,
     preprocess_query,
 )
 from mcp_codesearch.storage.qdrant import QdrantStorage
@@ -167,8 +168,6 @@ class TestParseQueryEdgeCases:
 
     def test_file_pattern_filter(self):
         """file:pattern is parsed (lines 304-305)."""
-        from mcp_codesearch.search.preprocess import parse_query
-
         result = parse_query("authentication file:*.py")
 
         assert result.file_pattern == "*.py"
@@ -176,8 +175,6 @@ class TestParseQueryEdgeCases:
 
     def test_scope_method_normalized(self):
         """scope:method is normalized to function (lines 321-326)."""
-        from mcp_codesearch.search.preprocess import parse_query
-
         result = parse_query("handler scope:method")
 
         assert result.scope == "function"  # method -> function
@@ -185,8 +182,6 @@ class TestParseQueryEdgeCases:
 
     def test_scope_function(self):
         """scope:function is parsed (lines 321-326)."""
-        from mcp_codesearch.search.preprocess import parse_query
-
         result = parse_query("handler scope:function")
 
         assert result.scope == "function"
@@ -195,8 +190,6 @@ class TestParseQueryEdgeCases:
     def test_scope_struct_enum_module_normalized_to_class(self):
         """scope:struct/enum/interface/type/module collapse onto the class
         bucket and are stripped from the embedded query text."""
-        from mcp_codesearch.search.preprocess import parse_query
-
         for token in ("struct", "enum", "interface", "type", "module"):
             result = parse_query(f"handler scope:{token}")
 
@@ -206,8 +199,6 @@ class TestParseQueryEdgeCases:
 
     def test_docs_prefix_not_parsed_as_filter(self):
         """docs: prefix is treated as plain text (feature removed)."""
-        from mcp_codesearch.search.preprocess import parse_query
-
         result = parse_query("authentication docs:")
 
         assert "docs:" in result.text or "authentication" in result.text

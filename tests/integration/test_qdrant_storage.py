@@ -1,16 +1,16 @@
 """Integration tests for QdrantStorage with real Qdrant."""
 
+import re
+from unittest.mock import MagicMock, patch
+
 import pytest
+from qdrant_client.models import PointStruct
+from qdrant_client.models import SparseVector as QdrantSparse
 from vector_core.storage.qdrant import QdrantConnectionError
 
-from mcp_codesearch.storage.qdrant import (
-    ChunkPoint,
-    FilePoint,
-    QdrantStorage,
-    collection_name,
-)
+from mcp_codesearch.storage.qdrant import QdrantStorage, collection_name
 
-from .conftest import requires_qdrant
+from .conftest import ChunkPoint, FilePoint, requires_qdrant
 
 
 @requires_qdrant
@@ -56,14 +56,17 @@ class TestCollectionManagement:
         exists = await qdrant_storage.collection_exists("nonexistent_xyz123")
         assert exists is False
 
-    async def test_list_collections(self, qdrant_storage, test_collection_name):
-        """List codesearch collections."""
-        await qdrant_storage.create_collection(test_collection_name)
-
-        collections = await qdrant_storage.list_collections()
-        assert test_collection_name in collections
-
-        await qdrant_storage.delete_collection(test_collection_name)
+    async def test_list_collections(self, qdrant_storage, test_collection):
+        """List the collections of the current identity, and the others apart."""
+        current = collection_name(f"/{test_collection}")
+        await qdrant_storage.create_collection(current)
+        try:
+            listed = await qdrant_storage.list_collections()
+            preserved = await qdrant_storage.list_preserved_collections()
+        finally:
+            await qdrant_storage.delete_collection(current)
+        assert current in listed and test_collection not in listed
+        assert test_collection in preserved and current not in preserved
 
 
 @requires_qdrant
@@ -75,7 +78,7 @@ class TestCollectionName:
         name1 = collection_name("/path/to/code")
         name2 = collection_name("/path/to/code")
         assert name1 == name2
-        assert name1.startswith("codesearch_")
+        assert name1.startswith("csg_")
 
     def test_collection_name_trailing_slash(self):
         """Trailing slashes normalized."""
@@ -185,7 +188,7 @@ class TestFileOperations:
             sample_sparse_vector,
         )
 
-        await qdrant_storage.delete_by_path(test_collection, sample_file_point.path)
+        await qdrant_storage.delete_by_paths_batch(test_collection, [sample_file_point.path])
 
         indexed = await qdrant_storage.get_indexed_files(test_collection)
         assert sample_file_point.path not in indexed
@@ -238,9 +241,6 @@ class TestBatchOperations:
         sample_sparse_vector,
     ):
         """Batch upsert multiple files."""
-        from qdrant_client.models import PointStruct
-        from qdrant_client.models import SparseVector as QdrantSparse
-
         points = []
         for i in range(10):
             point = PointStruct(
@@ -864,8 +864,6 @@ class TestQdrantEdgeCases:
         so this path with 50k+ content can only be hit with mocked data.
         This tests the defensive code path.
         """
-        from unittest.mock import MagicMock, patch
-
         # Create a mock point with large content that would trigger line 617
         large_content = "x" * 25000 + "uniqueLargeMarker" + "x" * 26000
         mock_point = MagicMock()
@@ -932,9 +930,6 @@ class TestQdrantEdgeCases:
         sample_sparse_vector,
     ):
         """Exact match falls back on malformed regex (lines 620-622)."""
-        import re
-        from unittest.mock import patch
-
         chunk = ChunkPoint(
             path="src/test.py",
             abs_path="/project/src/test.py",
@@ -1030,11 +1025,6 @@ class TestQdrantEdgeCases:
         sample_sparse_vector,
     ):
         """Upsert batch retries on transient errors (lines 295-299)."""
-        from unittest.mock import patch
-
-        from qdrant_client.models import PointStruct
-        from qdrant_client.models import SparseVector as QdrantSparse
-
         # Create test points
         points = [
             PointStruct(
@@ -1059,13 +1049,13 @@ class TestQdrantEdgeCases:
         call_count = 0
         original_upsert = None
 
-        async def mock_upsert(collection, batch):
+        async def mock_upsert(*args, **kwargs):
             nonlocal call_count
             call_count += 1
             if call_count == 1:
                 raise Exception("Transient error")
             # On retry, succeed
-            return await original_upsert(collection, batch)
+            return await original_upsert(*args, **kwargs)
 
         client = await qdrant_storage._get_client()
         original_upsert = client.upsert
@@ -1084,11 +1074,6 @@ class TestQdrantEdgeCases:
         sample_sparse_vector,
     ):
         """Upsert batch raises after all retries exhausted (lines 300-301)."""
-        from unittest.mock import patch
-
-        from qdrant_client.models import PointStruct
-        from qdrant_client.models import SparseVector as QdrantSparse
-
         # Create test points
         points = [
             PointStruct(

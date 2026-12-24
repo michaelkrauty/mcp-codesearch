@@ -1,9 +1,9 @@
 """Tests for query planning and execution."""
 
-import json
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
+from vector_core import SparseVector
 
 from mcp_codesearch.search.preprocess import ParsedQuery, preprocess_query
 from mcp_codesearch.search.query import (
@@ -13,7 +13,7 @@ from mcp_codesearch.search.query import (
     _merge_results,
     _normalize_scores,
     _plan_query,
-    format_results,
+    path_filter,
     search_codebase,
 )
 from mcp_codesearch.storage.qdrant import SearchResult
@@ -96,25 +96,31 @@ class TestPathBoosting:
         # tests/ should demote score
         assert boosted[0].score < 0.5
 
-    def test_vendor_demotion(self):
-        results = [self._make_result("vendor/lib/code.py", 0.5)]
-        boosted = _apply_path_boost(results)
+    def test_vendored_code_is_demoted_most(self):
+        paths = ["src/a.py", "scripts/a.py", "tests/test_a.py", "vendor/a.py"]
+        boosted = _apply_path_boost([self._make_result(path, 0.5) for path in reversed(paths)])
+        assert [r.path for r in boosted] == paths
 
-        # vendor/ should demote score significantly
-        assert boosted[0].score < 0.5  # Lower than original
-        assert boosted[0].score < 0.35  # Significantly demoted
+    def test_reorders_only_near_ties(self):
+        """One place apart, source code comes first; well apart, relevance decides."""
+        second = 61 / 62  # RRF score of the second hit, relative to that of the first
+        for score, first in ((second, "src/main.py"), (0.8, "tests/test_main.py")):
+            boosted = _apply_path_boost(
+                [
+                    self._make_result("tests/test_main.py", 1.0),
+                    self._make_result("src/main.py", score),
+                ]
+            )
+            assert boosted[0].path == first
 
-    def test_relative_ordering(self):
-        results = [
-            self._make_result("tests/test.py", 0.6),
-            self._make_result("src/main.py", 0.5),
-        ]
-        boosted = _apply_path_boost(results)
-
-        # src/ file should rank higher despite lower base score
-        src_result = next(r for r in boosted if "src/" in r.path)
-        test_result = next(r for r in boosted if "tests/" in r.path)
-        assert src_result.score > test_result.score
+    def test_even_the_worst_path_keeps_the_best_hit_among_the_first_ten(self):
+        """Path preferences of up to 0.3 used to decide between RRF scores below 0.03."""
+        best = "vendor/generated/tests/fixtures/mocks/test_x.pb.gen.go"
+        others = [f"src/lib/core/app/pkg/{i}.py" for i in range(2, 51)]
+        paths = enumerate([best, *others], 1)
+        hits = [self._make_result(path, 1.8 / (60 + rank)) for rank, path in paths]
+        ranked = _apply_path_boost(_normalize_scores(hits))
+        assert [r.path for r in ranked].index(best) < 10
 
     def test_exact_match_tiers_survive_boost(self):
         """Exact-match score tiers (name=3.0/summary=2.0/content=1.0) must not
@@ -348,363 +354,211 @@ class TestResultMerging:
             content="test content",
         )
 
-    def test_no_duplicates(self):
-        primary = [
-            self._make_result("a.py", 1, 1.0),
-            self._make_result("b.py", 1, 0.9),
+    def test_exact_matches_come_first_and_once(self):
+        exact = [self._make_result("a.py", 1, 3.0), self._make_result("b.py", 1, 1.0)]
+        semantic = [self._make_result("c.py", 1, 1.0), self._make_result("a.py", 1, 0.8)]
+        merged = _merge_results(exact, semantic)
+        assert [r.path for r in merged] == ["a.py", "b.py", "c.py"]
+
+    def test_tiers_stay_apart_whatever_the_path(self):
+        """The best semantic hit scores 1, as much as a match in the content."""
+        exact = [
+            self._make_result("vendor/generated/name.py", 1, 3.0),
+            self._make_result("vendor/generated/summary.py", 1, 2.0),
+            self._make_result("vendor/generated/content.py", 1, 1.0),
         ]
-        secondary = [
-            self._make_result("a.py", 1, 0.8),  # Duplicate
-            self._make_result("c.py", 1, 0.7),
+        semantic = [self._make_result("src/lib/core/best.py", 1, 1.0)]
+        # The lowest tiers are also the most relevant ones here.
+        semantic += [
+            self._make_result("vendor/generated/content.py", 1, 0.99),
+            self._make_result("vendor/generated/summary.py", 1, 0.5),
         ]
-        merged = _merge_results(primary, secondary)
-
-        assert len(merged) == 3
-        paths = [r.path for r in merged]
-        assert paths.count("a.py") == 1
-
-    def test_primary_priority(self):
-        primary = [self._make_result("a.py", 1, 1.0)]
-        secondary = [self._make_result("a.py", 1, 0.5)]
-
-        merged = _merge_results(primary, secondary)
-
-        # Primary's score should be preserved
-        assert merged[0].score == 1.0
-
-    def test_order_preserved(self):
-        primary = [
-            self._make_result("a.py", 1, 1.0),
-            self._make_result("b.py", 1, 0.9),
+        ranked = _apply_path_boost(_merge_results(exact, semantic))
+        assert [r.path.rpartition("/")[2] for r in ranked] == [
+            "name.py",
+            "summary.py",
+            "content.py",
+            "best.py",
         ]
-        secondary = [
-            self._make_result("c.py", 1, 0.8),
-        ]
-        merged = _merge_results(primary, secondary)
 
-        # Order: primary first, then secondary
-        assert merged[0].path == "a.py"
-        assert merged[1].path == "b.py"
-        assert merged[2].path == "c.py"
-
-
-class TestFormatResults:
-    """Tests for format_results function."""
-
-    def _make_file_result(self, path: str, score: float = 0.9) -> SearchResult:
-        return SearchResult(
-            path=path,
-            score=score,
-            point_type="file",
-            language="python",
-            summary="Test file summary",
-            line_count=100,
-            chunk_type=None,
-            name=None,
-            start_line=None,
-            end_line=None,
-            content=None,
-        )
-
-    def _make_chunk_result(
-        self, path: str, name: str, score: float = 0.8
-    ) -> SearchResult:
-        return SearchResult(
-            path=path,
-            score=score,
-            point_type="chunk",
-            language="python",
-            summary=None,
-            line_count=None,
-            chunk_type="function",
-            name=name,
-            start_line=10,
-            end_line=25,
-            content="def test():\n    pass",
-        )
-
-    def test_empty_results_text(self):
-        """Empty results in text format."""
-        result = format_results([], output_format="text")
-        assert "No results found" in result
-
-    def test_empty_results_json(self):
-        """Empty results in JSON format."""
-        result = format_results([], output_format="json")
-        assert result == "[]"
-
-    def test_text_format_file(self):
-        """Text format for file result."""
-        results = [self._make_file_result("src/main.py")]
-
-        output = format_results(results, output_format="text")
-
-        assert "src/main.py" in output
-        assert "python" in output
-        assert "100 lines" in output
-
-    def test_text_format_chunk(self):
-        """Text format for chunk result."""
-        results = [self._make_chunk_result("src/main.py", "handleRequest")]
-
-        output = format_results(results, output_format="text")
-
-        assert "src/main.py:10-25" in output
-        assert "handleRequest" in output
-        assert "function" in output
-
-    def test_json_format(self):
-        """JSON format output."""
-        results = [self._make_file_result("src/main.py", 0.9)]
-
-        output = format_results(results, output_format="json")
-        parsed = json.loads(output)
-
-        assert len(parsed) == 1
-        assert parsed[0]["path"] == "src/main.py"
-        assert parsed[0]["score"] == 0.9
-
-    def test_json_format_all_fields(self):
-        """JSON format includes all fields."""
-        results = [self._make_chunk_result("src/main.py", "test")]
-
-        output = format_results(results, output_format="json")
-        parsed = json.loads(output)
-
-        assert "path" in parsed[0]
-        assert "score" in parsed[0]
-        assert "type" in parsed[0]
-        assert "language" in parsed[0]
-        assert "chunk_type" in parsed[0]
-        assert "name" in parsed[0]
-        assert "start_line" in parsed[0]
-        assert "end_line" in parsed[0]
-        assert "content" in parsed[0]
-
-    def test_markdown_format_file(self):
-        """Markdown format for file result."""
-        results = [self._make_file_result("src/main.py")]
-
-        output = format_results(results, output_format="markdown")
-
-        assert "`src/main.py`" in output
-        assert "###" in output  # Header
-        assert "python" in output
-
-    def test_markdown_format_chunk(self):
-        """Markdown format for chunk result."""
-        results = [self._make_chunk_result("src/main.py", "handleRequest")]
-
-        output = format_results(results, output_format="markdown")
-
-        assert "```python" in output  # Code block
-        assert "handleRequest" in output
-
-    def test_content_truncation(self):
-        """Content is truncated in output."""
-        result = SearchResult(
-            path="test.py",
-            score=0.5,
-            point_type="chunk",
-            language="python",
-            summary=None,
-            line_count=None,
-            chunk_type="function",
-            name="test",
-            start_line=1,
-            end_line=10,
-            content="x" * 1000,
-        )
-
-        output = format_results([result], content_length=100)
-
-        # Should be much shorter than 1000 chars
-        assert len(output) < 500
-
-    def test_summary_truncation(self):
-        """Summary is truncated in output."""
-        result = SearchResult(
-            path="test.py",
-            score=0.5,
-            point_type="file",
-            language="python",
-            summary="x" * 500,
-            line_count=100,
-            chunk_type=None,
-            name=None,
-            start_line=None,
-            end_line=None,
-            content=None,
-        )
-
-        output = format_results([result], summary_length=50)
-
-        # Should be much shorter than 500 chars
-        assert len(output) < 300
+    def test_relevance_orders_matches_of_the_same_tier(self):
+        """They came in the order of their random IDs, whatever else the query said."""
+        exact = [self._make_result(f"{name}.py", 1, 3.0) for name in ("other", "good", "best")]
+        semantic = [self._make_result("best.py", 1, 1.0), self._make_result("good.py", 1, 0.6)]
+        ranked = _apply_path_boost(_merge_results(exact, semantic))
+        assert [r.path for r in ranked] == ["best.py", "good.py", "other.py"]
 
 
 class TestSearchCodebase:
     """Tests for search_codebase function execution paths."""
 
-    @pytest.mark.asyncio
-    async def test_exact_phrase_query_path(self):
-        """EXACT_PHRASE query type uses exact_match_search (line 317)."""
-        from unittest.mock import AsyncMock, MagicMock
+    @staticmethod
+    def _hit(path: str = "src/a.py", score: float = 1.8 / 61, **fields) -> SearchResult:
+        values = {"point_type": "chunk", "language": "python", "chunk_type": "function"}
+        values |= {"start_line": 1, "end_line": 9, "name": "f", "content": "code", **fields}
+        return SearchResult(path=path, score=score, **values)
 
-        from mcp_codesearch.search.query import search_codebase
-
-        mock_storage = MagicMock()
-        mock_storage.exact_match_search = AsyncMock(return_value=[
-            SearchResult(
-                path="src/main.py",
-                score=1.0,
-                point_type="chunk",
-                language="python",
-                summary=None,
-                line_count=None,
-                chunk_type="function",
-                name="test",
-                start_line=1,
-                end_line=10,
-                content="exact phrase here",
-            )
-        ])
-
-        mock_embedder = MagicMock()
-
-        # Mock global vocabulary
-        mock_global_vocab = MagicMock()
-        mock_global_vocab.vectorize_query.return_value = MagicMock(indices=[0, 1], values=[1.0, 1.0])
-
-        # Quoted query triggers EXACT_PHRASE path
-        results = await search_codebase(
-            query='"exact phrase"',
-            codebase_path="/test",
-            storage=mock_storage,
-            embedder=mock_embedder,
-            global_vocab=mock_global_vocab,
-            mode="both",
-            language=None,
-            limit=10,
+    @staticmethod
+    async def _search(query, *, hybrid=(), exact=(), indices=(0, 1), **options):
+        """Search with these stored results; returns the hits and the mocked storage."""
+        storage = MagicMock()
+        storage.hybrid_search = AsyncMock(side_effect=lambda **_: [r.model_copy() for r in hybrid])
+        storage.exact_match_search = AsyncMock(
+            side_effect=lambda **_: [r.model_copy() for r in exact]
         )
+        storage.rollup_files = AsyncMock(side_effect=lambda _collection, results: results)
+        storage._ensure_text_indexes = AsyncMock(return_value=True)
+        embedder = MagicMock()
+        embedder.embed_single_cached = AsyncMock(return_value=[0.1])
+        vocab = MagicMock()
+        vocab.vectorize_query.return_value = SparseVector(list(indices), [1.0] * len(indices))
+        found = await search_codebase(query, "/test", storage, embedder, vocab, **options)
+        return found, storage
 
-        # Should have called exact_match_search, not hybrid_search
-        mock_storage.exact_match_search.assert_called_once()
-        assert len(results) >= 1
+    async def test_exact_phrase_skips_the_semantic_search(self):
+        found, storage = await self._search('"exact phrase"', exact=[self._hit(score=1.0)])
+        assert storage.exact_match_search.await_args.kwargs["query"] == "exact phrase"
+        storage.hybrid_search.assert_not_called()
+        assert len(found) == 1
 
-    @pytest.mark.asyncio
-    async def test_name_semantic_query_path(self):
-        """NAME_SEMANTIC query type does name lookup + semantic search (lines 328-350)."""
-        from unittest.mock import AsyncMock, MagicMock
-
-        from mcp_codesearch.search.query import search_codebase
-
-        mock_storage = MagicMock()
-        # Name results from exact_match_search
-        mock_storage.exact_match_search = AsyncMock(return_value=[
-            SearchResult(
-                path="src/main.py",
-                score=1.0,
-                point_type="chunk",
-                language="python",
-                summary=None,
-                line_count=None,
-                chunk_type="function",
-                name="validate",
-                start_line=1,
-                end_line=10,
-                content="def validate(): pass",
-            )
-        ])
-        # Semantic results from hybrid_search
-        mock_storage.hybrid_search = AsyncMock(return_value=[
-            SearchResult(
-                path="src/other.py",
-                score=0.8,
-                point_type="chunk",
-                language="python",
-                summary=None,
-                line_count=None,
-                chunk_type="function",
-                name="check_input",
-                start_line=1,
-                end_line=10,
-                content="def check_input(): pass",
-            )
-        ])
-
-        mock_embedder = MagicMock()
-        mock_embedder.embed_single_cached = AsyncMock(return_value=[0.1] * 384)
-
-        # Mock global vocabulary
-        mock_global_vocab = MagicMock()
-        mock_global_vocab.vectorize_query.return_value = MagicMock(indices=[0, 1, 2], values=[1.0, 1.0, 1.0])
-
-        # fn:validate + additional text triggers NAME_SEMANTIC path
-        results = await search_codebase(
-            query="fn:validate input data",
-            codebase_path="/test",
-            storage=mock_storage,
-            embedder=mock_embedder,
-            global_vocab=mock_global_vocab,
-            mode="both",
-            language=None,
-            limit=10,
+    async def test_name_with_text_merges_both_searches(self):
+        found, storage = await self._search(
+            "fn:validate input data",
+            exact=[self._hit("src/main.py", 3.0, name="validate")],
+            hybrid=[self._hit("src/other.py", name="validate_all")],
         )
+        storage.exact_match_search.assert_awaited_once()
+        storage.hybrid_search.assert_awaited_once()
+        assert [r.path for r in found] == ["src/main.py", "src/other.py"]
 
-        # Should have called both exact_match_search and hybrid_search
-        mock_storage.exact_match_search.assert_called_once()
-        mock_storage.hybrid_search.assert_called_once()
-        # Results should include both (merged)
-        assert len(results) >= 1
+    @pytest.mark.parametrize(
+        "query",
+        [
+            "how are failed requests retried",
+            "error handling",
+            "QdrantStorage hybrid_search",
+            "std::vector",
+            "a.b.c",
+            "retry path:src",  # one word, but its text is not all of the query
+        ],
+    )
+    async def test_semantic_queries_scan_nothing(self, query):
+        """RRF scores never reach the old threshold of 0.3, so every query of several
+        words also scanned the whole collection for its exact text, in vain."""
+        _found, storage = await self._search(query, hybrid=[self._hit()])
+        calls = storage.exact_match_search.await_args_list
+        assert all(call.kwargs.get("names_only") for call in calls)
+        assert bool(calls) is (query == "retry path:src")
 
+    @pytest.mark.parametrize("query", ["retry", "UserService", "MAX_RETRIES", "_private", "naïve"])
+    async def test_one_word_also_looks_up_a_definition(self, query):
+        """Hybrid search ranks a definition like any other mention of its name."""
+        usages = [self._hit(f"src/use{i}.py", 1.8 / (60 + i)) for i in range(1, 6)]
+        definition = self._hit("src/define.py", 3.0, name=query)
+        found, storage = await self._search(query, hybrid=usages, exact=[definition])
+        assert storage.exact_match_search.await_args.kwargs["names_only"] is True
+        assert [r.path for r in found[:2]] == ["src/define.py", "src/use1.py"]
 
-    @pytest.mark.asyncio
-    async def test_name_lookup_without_postfilter_ranks_exact(self):
-        """A bare cls:/fn: lookup ranks exact-match results (rank=True) so the
-        definition is not lost to scroll-order truncation."""
-        mock_storage = MagicMock()
-        mock_storage.exact_match_search = AsyncMock(return_value=[])
-        mock_embedder = MagicMock()
-        mock_global_vocab = MagicMock()
-
-        await search_codebase(
-            query="cls:Foo", codebase_path="/test", storage=mock_storage,
-            embedder=mock_embedder, global_vocab=mock_global_vocab, limit=10,
+    @pytest.mark.parametrize(
+        ("hybrid", "indices"),
+        [((), (0, 1)), ("hit", ()), ((), ())],
+        ids=["no hits", "no known word", "neither"],
+    )
+    async def test_literal_text_is_the_last_resort(self, hybrid, indices):
+        """Such as an operator, which no word of the vocabulary stands for."""
+        literal = self._hit("src/literal.py", 1.0)
+        found, storage = await self._search(
+            "=> =>", hybrid=[self._hit()] if hybrid else [], exact=[literal], indices=indices
         )
+        call = storage.exact_match_search.await_args.kwargs
+        assert call["query"] == "=> =>" and "names_only" not in call
+        assert found[0].path == "src/literal.py"
 
-        assert mock_storage.exact_match_search.call_args.kwargs["rank"] is True
+    async def test_rrf_scores_are_scaled_before_path_preferences(self):
+        """A test both searches found loses a place or two, not to every source file."""
+        hybrid = [self._hit("tests/test_retry.py", 1.8 / 61)]
+        hybrid += [self._hit(f"src/{i}.py", 1.0 / (60 + i)) for i in range(1, 15)]
+        found, _storage = await self._search("retry with backoff", hybrid=hybrid)
+        assert found[0].path == "tests/test_retry.py"
+        assert found[0].score == 1.0 and 0.5 < found[1].score < 0.65
 
-    @pytest.mark.asyncio
-    async def test_name_lookup_with_path_filter_disables_ranking(self):
-        """With an un-pushed post-filter (path:) ranking is disabled so the
-        score sort cannot starve the lower-scored matches the filter wants."""
-        mock_storage = MagicMock()
-        mock_storage.exact_match_search = AsyncMock(return_value=[])
-        mock_embedder = MagicMock()
-        mock_global_vocab = MagicMock()
+    @pytest.mark.parametrize(
+        ("query", "options", "rank"),
+        [
+            ("cls:Foo", {}, True),
+            ("cls:Foo path:src", {}, True),
+            ("cls:Foo -path:test", {}, True),
+            ("cls:Foo", {"path_prefix": "src"}, True),
+            ("cls:Foo scope:test", {}, False),
+            ("cls:Foo", {"mode": "file"}, False),
+        ],
+    )
+    async def test_exact_matches_are_ranked_if_the_scan_applies_every_filter(
+        self, query, options, rank
+    ):
+        """Ranking first and filtering later could cut off every match that is wanted,
+        so a filter must either be part of the scan or turn ranking off."""
+        _found, storage = await self._search(query, **options)
+        call = storage.exact_match_search.await_args.kwargs
+        assert call["rank"] is rank
+        if "path" in query or options.get("path_prefix"):
+            assert call["path_predicate"]("src/a.py")
+            assert not call["path_predicate"]("test/b.py")
 
-        await search_codebase(
-            query="cls:Foo path:src", codebase_path="/test", storage=mock_storage,
-            embedder=mock_embedder, global_vocab=mock_global_vocab, limit=10,
+    async def test_prefix_constrains_retrieval(self):
+        """Otherwise the hits in it could all rank below the candidates retrieved."""
+        paths = ("lib/mysrc/b.py", "src/my_app/a.py", "src/my_apps/c.py")
+        found, storage = await self._search(
+            "error handling",
+            hybrid=[self._hit(path) for path in paths],
+            path_prefix="src/my_app",
         )
+        assert [r.path for r in found] == ["src/my_app/a.py"]
+        call = storage.hybrid_search.await_args.kwargs
+        assert call["path_text_tokens"] == ["src", "my", "app"] and call["limit"] == 100
 
-        assert mock_storage.exact_match_search.call_args.kwargs["rank"] is False
 
-    @pytest.mark.asyncio
-    async def test_scope_filter_disables_ranking(self):
-        """scope: is post-filtered too, so it disables exact-match ranking."""
-        mock_storage = MagicMock()
-        mock_storage.exact_match_search = AsyncMock(return_value=[])
-        mock_embedder = MagicMock()
-        mock_global_vocab = MagicMock()
+class TestPathFilter:
+    """``--prefix`` is a path prefix, while ``path:`` matches part of the directories."""
 
-        await search_codebase(
-            query="cls:Foo scope:test", codebase_path="/test", storage=mock_storage,
-            embedder=mock_embedder, global_vocab=mock_global_vocab, limit=10,
-        )
+    @pytest.mark.parametrize(
+        ("path", "prefix", "operator"),
+        [
+            ("src/a.py", True, True),
+            ("src/deep/a.py", True, True),
+            ("lib/mysrc/b.py", False, True),
+            ("tests/src_helpers/c.py", False, True),
+            ("src_old/d.py", False, True),
+            ("vendor/src/e.py", False, True),
+            ("lib/src.py", False, False),
+            ("src", True, False),
+        ],
+    )
+    def test_prefix_and_path_operator(self, path, prefix, operator):
+        by_prefix = path_filter(ParsedQuery(text=""), "src")
+        by_operator = path_filter(ParsedQuery(text="", path_prefix="src"))
+        assert (by_prefix(path), by_operator(path)) == (prefix, operator)
 
-        assert mock_storage.exact_match_search.call_args.kwargs["rank"] is False
+    def test_prefix_can_be_a_file_or_several_components(self):
+        only = path_filter(ParsedQuery(text=""), "src/app/a.py")
+        assert only("src/app/a.py") and not only("src/app/a.pyi")
+        below = path_filter(ParsedQuery(text=""), "src/app")
+        assert below("src/app/a.py") and not below("src/apple/a.py")
+
+    def test_path_operator_can_end_within_a_component(self):
+        admits = path_filter(ParsedQuery(text="", path_prefix="src/mcp"))
+        assert admits("src/mcpx/a.py") and admits("lib/src/mcp_x/a.py")
+        assert not admits("src/lib/mcp/a.py") and not admits("mysrc/mcp/a.py")
+
+    def test_every_constraint_must_hold(self):
+        parsed = ParsedQuery(text="", path_prefix="app", file_pattern="*.py", exclude_paths=["gen"])
+        admits = path_filter(parsed, "src")
+        assert admits("src/app/A.PY")
+        for path in ("app/a.py", "src/a.py", "src/app/a.rs", "src/app/gen/a.py"):
+            assert not admits(path)
+
+    def test_no_constraint_needs_no_filter(self):
+        assert path_filter(ParsedQuery(text="")) is None
 
 
 class TestFilterByParsedQueryEdgeCases:
