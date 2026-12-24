@@ -294,6 +294,38 @@ class TestExactMatchRankFalse:
         assert len([r for r in results if r.score == 1.0]) == 3
 
 
+class TestNamesOnly:
+    """The lookup that accompanies every search for one word must stay cheap."""
+
+    @pytest.mark.asyncio
+    async def test_reads_only_points_whose_name_has_the_word(self, storage):
+        points = [
+            _point(1, name="Widget", content="class Widget: ..."),
+            _point(2, name="make_widget", content="return Widget()"),  # mentions it only
+        ]
+        storage._client_mock.scroll = AsyncMock(return_value=(points, None))
+
+        results = await storage.exact_match_search("col", "widget", names_only=True)
+
+        assert [r.name for r in results] == ["Widget"]
+        (flt,) = _scroll_filters(storage._client_mock)
+        assert [c.key for c in flt.should] == ["name"]
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("failure", ["no match", "scan", "index"])
+    async def test_never_scans_the_collection(self, storage, failure):
+        error = RuntimeError("unavailable")
+        client = storage._client_mock
+        client.scroll = AsyncMock(return_value=([], None))
+        if failure == "scan":
+            client.scroll.side_effect = error
+        elif failure == "index":
+            client.create_payload_index = AsyncMock(side_effect=error)
+
+        assert await storage.exact_match_search("col", "widget", names_only=True) == []
+        assert client.scroll.await_count == (0 if failure == "index" else 1)
+
+
 class TestExactMatchEmptyQuery:
     """An empty/quote-only phrase must not flood via the zero-width regex."""
 

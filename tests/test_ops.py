@@ -5,6 +5,7 @@ Backends are injected through :class:`Deps`, so no Qdrant or embedding service r
 
 from __future__ import annotations
 
+import functools
 import os
 import subprocess
 from contextlib import asynccontextmanager
@@ -21,11 +22,19 @@ from mcp_codesearch.ops import collections as ops_collections
 from mcp_codesearch.ops import indexing as ops_indexing
 from mcp_codesearch.ops import search as ops_search
 from mcp_codesearch.ops import similar as ops_similar
-from mcp_codesearch.ops._common import Deps
-from mcp_codesearch.ops.models import ChangedSearchOpResult, IndexInfo, OpError
-from mcp_codesearch.services.indexing_service import IndexingStats
-from mcp_codesearch.services.search_service import SearchResponse
-from mcp_codesearch.storage.qdrant import EmbeddingDimMismatchError, SearchResult
+from mcp_codesearch.ops._common import Deps, prefix_in, resolve_root, resolve_scope
+from mcp_codesearch.ops.models import ChangedSearchOpResult, IndexInfo, OpError, Scope
+from mcp_codesearch.search import query as query_module
+from mcp_codesearch.services.indexing_service import IndexingStats, VocabularyRepairStats
+from mcp_codesearch.services.search_service import SearchResponse, SearchService
+from mcp_codesearch.settings import settings
+from mcp_codesearch.storage.qdrant import (
+    EmbeddingDeploymentMismatchError,
+    EmbeddingDimMismatchError,
+    EmbeddingModelMismatchError,
+    SearchResult,
+    VocabularyMismatchError,
+)
 
 FINGERPRINT = "a" * 64
 COLLECTION_ID = f"csg_{FINGERPRINT}_{'b' * 12}"
@@ -67,9 +76,18 @@ def _indexing(index_result: tuple = (0, 0, None)) -> MagicMock:
     return svc
 
 
+def _storage(*indexed: object) -> MagicMock:
+    """Storage that holds an index for each of these codebase roots."""
+    storage = MagicMock()
+    storage.collection_name = str
+    storage.list_collections = AsyncMock(return_value=[str(root) for root in indexed])
+    storage._ensure_text_indexes = AsyncMock(return_value=True)
+    return storage
+
+
 def _deps(**overrides: object) -> Deps:
     """Deps whose every provider is a mock; override pieces per test."""
-    storage = overrides.pop("storage", MagicMock())
+    storage = overrides.pop("storage", _storage())
     embedder = overrides.pop("embedder", MagicMock())
     vocab = overrides.pop("vocab", MagicMock())
     indexing = overrides.pop("indexing", _indexing())
@@ -90,10 +108,10 @@ def _deps(**overrides: object) -> Deps:
 
 
 def test_op_error_exit_codes_and_mcp_text():
-    assert OpError("bad", "validation").exit_code == 2
-    assert OpError("down", "unavailable").exit_code == 1
-    assert OpError("x").for_mcp() == "x"
-    assert OpError("x", mcp_message="Error: X").for_mcp() == "Error: X"
+    assert OpError("bad", "invalid_input").exit_code == 2
+    assert OpError("down", "qdrant_error").exit_code == 1
+    assert OpError("x").mcp_message == "x"
+    assert OpError("x", mcp_message="X").mcp_message == "X"
 
 
 def test_index_info_note_and_changed():
@@ -111,35 +129,51 @@ def test_index_info_note_and_changed():
 # --------------------------------------------------------------------------- #
 
 
-async def test_ensure_index_legacy_auto_index_error_keeps_mcp_text(tmp_path):
-    deps = _deps(auto_index=AsyncMock(return_value=(0, 0, None, "Error: boom\nmore")))
-    with pytest.raises(OpError) as exc:
-        await ops_indexing.ensure_index(str(tmp_path), deps)
-    assert exc.value.code == "index"
-    assert exc.value.for_mcp() == "Error: boom\nmore"
-
-
-async def test_ensure_index_maps_identity_mismatch_to_cli_hint(tmp_path):
+@pytest.mark.parametrize(
+    "error",
+    [
+        EmbeddingDimMismatchError("c", expected=8, actual=4),
+        EmbeddingModelMismatchError("c", expected="new", actual="old"),
+        EmbeddingDeploymentMismatchError("c", expected="new", actual="old"),
+        VocabularyMismatchError("c"),
+    ],
+)
+async def test_unusable_index_says_how_to_rebuild_it(error, tmp_path):
+    """Each frontend names its own way: an MCP client cannot run a command."""
+    root = tmp_path / "my repo"
+    root.mkdir()
     indexing = _indexing()
-    indexing.index.side_effect = EmbeddingDimMismatchError("c", expected=8, actual=4)
-    with pytest.raises(OpError) as exc:
-        await ops_indexing.ensure_index(str(tmp_path), _deps(indexing=indexing))
-    assert exc.value.code == "index"
-    expected_cmd = f"codesearch index --force -p {tmp_path}"
-    assert expected_cmd in exc.value.message
+    indexing.index.side_effect = error
+    for run in (ops_indexing.ensure_index, ops_indexing.run_index):
+        with pytest.raises(OpError) as exc:
+            await run(str(root), deps=_deps(indexing=indexing))
+        assert exc.value.code == "index_error" and str(error) in exc.value.message
+        command = f"codesearch index --force -p '{root}'"
+        assert exc.value.message.endswith(command)
+        assert "codesearch index" not in exc.value.mcp_message
+        assert f'index_codebase(path="{root}", force=True)' in exc.value.mcp_message
     # Ensure the recovery command parses cleanly through the CLI.
-    parsed = build_parser().parse_args(route_argv(["index", "--force", "-p", str(tmp_path)]))
-    assert parsed.command == "index"
-    assert parsed.force is True
-    assert parsed.path == str(tmp_path)
+    parsed = build_parser().parse_args(route_argv(["index", "--force", "-p", str(root)]))
+    assert (parsed.command, parsed.force, parsed.path) == ("index", True, str(root))
 
 
-async def test_ensure_index_maps_qdrant_outage_to_unavailable(tmp_path):
+async def test_only_a_search_gives_up_early_on_the_embedding_service(tmp_path, monkeypatch):
+    """vector-core retries documents for ten minutes, which suits an indexing command."""
+    monkeypatch.setattr(type(settings), "embedding_query_retry_timeout_seconds", 5.0, raising=False)
     indexing = _indexing()
-    indexing.index.side_effect = QdrantConnectionError("refused")
-    with pytest.raises(OpError) as exc:
-        await ops_indexing.ensure_index(str(tmp_path), _deps(indexing=indexing))
-    assert exc.value.code == "unavailable" and exc.value.exit_code == 1
+    await ops_indexing.ensure_index(str(tmp_path), _deps(indexing=indexing))
+    assert indexing.index.await_args.kwargs == {"retry_timeout": 5.0}
+    await ops_indexing.run_index(str(tmp_path), deps=_deps(indexing=indexing))
+    assert "retry_timeout" not in indexing.index.await_args.kwargs
+
+
+async def test_backend_failures_reach_the_frontend_unchanged(tmp_path):
+    """as_op_error() describes them there, for every operation alike."""
+    indexing = _indexing()
+    for error in (QdrantConnectionError("refused"), EmbeddingServiceError("down")):
+        indexing.index.side_effect = error
+        with pytest.raises(type(error)):
+            await ops_indexing.run_index(str(tmp_path), force=True, deps=_deps(indexing=indexing))
 
 
 async def test_run_index_incremental_and_force(tmp_path):
@@ -149,7 +183,7 @@ async def test_run_index_incremental_and_force(tmp_path):
         str(tmp_path), deps=_deps(indexing=indexing, search=search)
     )
     assert (result.force, result.files_indexed) == (False, 0)
-    indexing.index.assert_awaited_once_with(str(tmp_path))
+    indexing.index.assert_awaited_once_with(str(tmp_path), force=False)
     search.invalidate_cache.assert_not_called()
 
     indexing.index = AsyncMock(return_value=(2, 5, _stats()))
@@ -161,26 +195,17 @@ async def test_run_index_incremental_and_force(tmp_path):
     assert (result.force, result.files_indexed, result.chunks_indexed) == (True, 2, 5)
 
 
-async def test_run_index_force_embedding_outage(tmp_path):
-    indexing = _indexing()
-    indexing.index.side_effect = EmbeddingServiceError("down")
-    with pytest.raises(OpError) as exc:
-        await ops_indexing.run_index(str(tmp_path), force=True, deps=_deps(indexing=indexing))
-    assert exc.value.code == "unavailable"
-    assert exc.value.for_mcp().startswith("Error: Embedding service unavailable.")
-
-
 async def test_run_index_rejects_missing_path(tmp_path):
     with pytest.raises(OpError) as exc:
         await ops_indexing.run_index(str(tmp_path / "missing"), deps=_deps())
-    assert exc.value.code == "validation"
-    assert exc.value.for_mcp().startswith("Error: Path does not exist")
+    assert exc.value.code == "invalid_input"
+    assert exc.value.message.startswith("path does not exist: ")
 
 
 @pytest.mark.parametrize("repair", [False, True])
 async def test_run_repair_vocabulary_full_delegates_without_enabling_repair(repair):
     indexing = _indexing()
-    report = object()
+    report = VocabularyRepairStats()
     indexing.repair_vocabulary = AsyncMock(return_value=report)
     result = await ops_indexing.run_repair_vocabulary(
         repair=repair, full=True, deps=_deps(indexing=indexing)
@@ -208,8 +233,8 @@ async def test_run_preview_index_groups_by_language(tmp_path):
 async def test_code_search_rejects_empty_query(query, tmp_path):
     with pytest.raises(OpError) as exc:
         await ops_search.run_code_search(query, str(tmp_path), deps=_deps())
-    assert exc.value.code == "validation"
-    assert exc.value.for_mcp().startswith("Error: Query cannot be empty.\n\nExamples")
+    assert exc.value.code == "invalid_input"
+    assert exc.value.message.startswith("the query cannot be empty.")
 
 
 async def test_code_search_returns_structured_results(tmp_path):
@@ -217,17 +242,15 @@ async def test_code_search_returns_structured_results(tmp_path):
     search = MagicMock()
     search.search = AsyncMock(
         return_value=SearchResponse(
-            formatted_output="x", raw_results=hits, results_count=2, inferred_language="typescript"
+            results=hits, truncated=True, warning="W", inferred_language="typescript"
         )
     )
     indexing = _indexing((2, 5, _stats()))
     result = await ops_search.run_code_search(
-        "useEffect hook",
-        str(tmp_path),
-        use_cache=False,
-        deps=_deps(search=search, indexing=indexing),
+        "useEffect hook", str(tmp_path), deps=_deps(search=search, indexing=indexing)
     )
-    assert result.results == hits
+    assert result.results == hits and result.truncated and result.warning == "W"
+    assert result.path == str(tmp_path) and result.prefix == ""
     assert result.index.changed and result.inferred_language == "typescript"
     search.invalidate_cache.assert_called_once_with(str(tmp_path))
     assert search.search.await_args.kwargs["skip_cache"] is True
@@ -235,7 +258,7 @@ async def test_code_search_returns_structured_results(tmp_path):
 
 async def test_code_search_uses_cache_by_default_when_unchanged(tmp_path):
     search = MagicMock()
-    search.search = AsyncMock(return_value=SearchResponse(formatted_output="x"))
+    search.search = AsyncMock(return_value=SearchResponse())
     result = await ops_search.run_code_search(
         "q", str(tmp_path), language="go", deps=_deps(search=search)
     )
@@ -243,69 +266,110 @@ async def test_code_search_uses_cache_by_default_when_unchanged(tmp_path):
     assert result.inferred_language is None
 
 
-async def test_code_search_embedding_outage(tmp_path):
-    search = MagicMock()
-    search.search = AsyncMock(side_effect=EmbeddingServiceError("offline"))
-    with pytest.raises(OpError) as exc:
-        await ops_search.run_code_search("q", str(tmp_path), deps=_deps(search=search))
-    assert exc.value.code == "unavailable"
-    assert exc.value.for_mcp().startswith("Error: Embedding service unavailable during search.")
-
-
 async def test_search_multiple_validation(tmp_path):
-    with pytest.raises(OpError, match="paths list cannot be empty"):
+    with pytest.raises(OpError, match="paths cannot be empty"):
         await ops_search.run_search_multiple("q", [], deps=_deps())
+    missing = [str(tmp_path / "nope"), str(tmp_path), str(tmp_path / "neither")]
     with pytest.raises(OpError) as exc:
-        await ops_search.run_search_multiple("q", [str(tmp_path / "nope")], deps=_deps())
-    assert exc.value.code == "validation"
-    assert "(does not exist)" in exc.value.message
+        await ops_search.run_search_multiple("q", missing, deps=_untouchable_deps())
+    assert exc.value.code == "invalid_input"
+    assert "nope" in exc.value.message and "neither" in exc.value.message
+
+
+def _index_that_fails_for(*broken: object) -> MagicMock:
+    async def index(path, **_options):
+        if path in map(str, broken):
+            raise QdrantConnectionError("offline")
+        return 0, 0, None
+
+    indexing = _indexing()
+    indexing.index = index
+    return indexing
 
 
 async def test_search_multiple_grouped_isolates_failures(tmp_path):
     good, bad = tmp_path / "good", tmp_path / "bad"
     good.mkdir()
     bad.mkdir()
-
-    async def auto_index(path):
-        return (0, 0, None, "Error: offline") if path == str(bad) else (0, 0, None, "")
-
     search = MagicMock()
-    search.search = AsyncMock(
-        return_value=SearchResponse(formatted_output="ok", raw_results=[_result()])
-    )
+    search.search = AsyncMock(return_value=SearchResponse(results=[_result()], truncated=True))
     result = await ops_search.run_search_multiple(
-        "q", [str(good), str(bad)], deps=_deps(search=search, auto_index=auto_index)
+        "q",
+        [str(good), str(bad)],
+        deps=_deps(search=search, indexing=_index_that_fails_for(bad)),
     )
-    assert not result.global_ranking
+    assert not result.global_ranking and result.truncated
     ok, failed = result.sections
-    assert ok.error is None and len(ok.results) == 1 and ok.formatted == "ok"
-    assert failed.error is not None and failed.error.for_mcp() == "Error: offline"
+    assert ok.error is None and len(ok.results) == 1
+    assert failed.error is not None and failed.error.code == "qdrant_error"
+    assert result.failed == [(str(bad), failed.error)]
 
 
-async def test_search_multiple_global_fuses_and_reports_skips(tmp_path):
+@pytest.mark.parametrize("global_ranking", [False, True])
+async def test_search_multiple_fails_if_every_codebase_does(tmp_path, global_ranking):
+    paths = [tmp_path / name for name in "ab"]
+    for path in paths:
+        path.mkdir()
+    with pytest.raises(OpError) as exc:
+        await ops_search.run_search_multiple(
+            "q",
+            [str(path) for path in paths],
+            global_ranking=global_ranking,
+            deps=_deps(indexing=_index_that_fails_for(*paths)),
+        )
+    assert exc.value.code == "qdrant_error"
+    assert all(f"{path}: Qdrant is unavailable" in exc.value.message for path in paths)
+
+
+def _embedder(error: Exception | None = None) -> MagicMock:
+    embedder = MagicMock()
+    embedder.embed_single_cached = AsyncMock(return_value=[0.1], side_effect=error)
+    return embedder
+
+
+async def test_search_multiple_global_fuses_and_reports_failures(tmp_path, monkeypatch):
     a, b, c = (tmp_path / n for n in "abc")
     for d in (a, b, c):
         d.mkdir()
 
-    async def auto_index(path):
-        return (0, 0, None, "Error: broken\ndetail") if path == str(c) else (0, 0, None, "")
-
     async def search_codebase(**kwargs):
         name = "a.py" if kwargs["codebase_path"] == str(a) else "b.py"
-        return [_result(name)]
+        return [_result(name), _result(f"more_{name}")][: kwargs["limit"]]
 
-    embedder = MagicMock()
-    embedder.embed_single_cached = AsyncMock(return_value=[0.1])
-    result = await ops_search.run_search_multiple(
+    monkeypatch.setattr(query_module, "search_codebase", search_codebase)
+    run = functools.partial(
+        ops_search.run_search_multiple,
         "q",
         [str(a), str(b), str(c)],
         global_ranking=True,
-        deps=_deps(embedder=embedder, auto_index=auto_index, search_codebase=search_codebase),
+        deps=_deps(embedder=_embedder(), indexing=_index_that_fails_for(c)),
     )
-    assert result.global_ranking
-    assert [h.rank for h in result.hits] == [1, 2]
-    assert {h.result.path for h in result.hits} == {"a.py", "b.py"}
-    assert result.skipped == [(str(c), "Error: broken")]
+    result = await run()
+    assert result.global_ranking and not result.truncated
+    assert [h.rank for h in result.hits] == [1, 2, 3, 4]
+    assert {h.result.path for h in result.hits[:2]} == {"a.py", "b.py"}
+    assert {h.root for h in result.hits} == {str(a), str(b)}
+    assert [(source, error.code) for source, error in result.failed] == [(str(c), "qdrant_error")]
+    capped = await run(limit=3)
+    assert len(capped.hits) == 3 and capped.truncated
+
+
+async def test_search_multiple_keeps_internal_detail_from_mcp(tmp_path, monkeypatch, caplog):
+    other = tmp_path / "other"
+    other.mkdir()
+
+    async def search_codebase(**kwargs):
+        if kwargs["codebase_path"] == str(other):
+            raise RuntimeError("secret detail")
+        return [_result()]
+
+    monkeypatch.setattr(query_module, "search_codebase", search_codebase)
+    result = await ops_search.run_search_multiple(
+        "q", [str(tmp_path), str(other)], global_ranking=True, deps=_deps(embedder=_embedder())
+    )
+    ((_source, error),) = result.failed
+    assert "secret detail" in error.message and "secret detail" in caplog.text
+    assert "secret detail" not in error.mcp_message
 
 
 def _git(repo, *args):
@@ -319,7 +383,7 @@ def _git(repo, *args):
 
 @pytest.fixture
 def git_repo(tmp_path):
-    _git(tmp_path, "init", "-q")
+    _git(tmp_path, "init", "-q", "-b", "main")
     (tmp_path / "old.py").write_text("x = 1\n")
     _git(tmp_path, "add", ".")
     _git(tmp_path, "commit", "-qm", "init")
@@ -331,21 +395,12 @@ async def test_search_changed_no_changes(git_repo):
     assert result.changed_files == set() and result.results == []
 
 
-async def test_search_changed_filters_to_changed_files(git_repo):
+async def test_search_changed_filters_to_changed_files(git_repo, monkeypatch):
     (git_repo / "new.py").write_text("y = 2\n")
-    _git(git_repo, "add", ".")
-    embedder = MagicMock()
-    embedder.embed_single_cached = AsyncMock(return_value=[0.1])
     search_codebase = AsyncMock(return_value=[_result("old.py"), _result("new.py")])
+    monkeypatch.setattr(query_module, "search_codebase", search_codebase)
     result = await ops_search.run_search_changed(
-        "q",
-        str(git_repo),
-        since="HEAD",
-        deps=_deps(
-            embedder=embedder,
-            auto_index=AsyncMock(return_value=(0, 0, None, "")),
-            search_codebase=search_codebase,
-        ),
+        "q", str(git_repo), since="HEAD", deps=_deps(embedder=_embedder())
     )
     assert result.changed_files == {"new.py"}
     assert [r.path for r in result.results] == ["new.py"]
@@ -353,28 +408,74 @@ async def test_search_changed_filters_to_changed_files(git_repo):
     assert result.pushdown and not result.post_filtered
 
 
+@pytest.mark.parametrize(
+    ("query", "options", "expected"),
+    [
+        ("q", {}, ["app/a.py", "app/b_gen.py", "lib/c.rs", "myapp/d.py"]),
+        ("q", {"path_prefix": "app"}, ["app/a.py", "app/b_gen.py"]),
+        ("q", {"path_prefix": "./app/", "exclude_paths": ["_gen"]}, ["app/a.py"]),
+        ("q path:app", {}, ["app/a.py", "app/b_gen.py", "myapp/d.py"]),
+        ("q -path:app", {}, ["lib/c.rs"]),
+        ("q file:*.rs", {}, ["lib/c.rs"]),
+    ],
+)
+async def test_search_changed_honors_every_filter(query, options, expected, git_repo, monkeypatch):
+    """Path filters select among the changed files, before any candidate is retrieved."""
+    for name in ("app/a.py", "app/b_gen.py", "lib/c.rs", "myapp/d.py"):
+        (git_repo / name).parent.mkdir(exist_ok=True)
+        (git_repo / name).write_text("z = 1\n")
+    search_codebase = AsyncMock(return_value=[_result(name) for name in expected])
+    monkeypatch.setattr(query_module, "search_codebase", search_codebase)
+    result = await ops_search.run_search_changed(
+        query,
+        str(git_repo),
+        since="main",
+        mode="chunk",
+        language="python",
+        **options,
+        deps=_deps(embedder=_embedder()),
+    )
+    passed = search_codebase.await_args.kwargs
+    assert passed["restrict_paths"] == expected
+    assert (passed["mode"], passed["language"]) == ("chunk", "python")
+    assert result.searched_files == len(expected) and len(result.changed_files) == 4
+    assert not result.post_filtered
+
+
+async def test_search_changed_says_when_filters_admit_nothing(git_repo):
+    (git_repo / "new.py").write_text("y = 2\n")
+    result = await ops_search.run_search_changed(
+        "q", str(git_repo), since="main", path_prefix="docs", deps=_deps()
+    )
+    assert result.results == [] and result.searched_files == 0
+    message = ops_search.changed_no_match_message(result, "HINT")
+    assert message == "None of the 1 files changed since 'main' match the path filters."
+
+
 async def test_search_changed_error_codes(git_repo, tmp_path_factory):
-    with pytest.raises(OpError) as exc:
-        await ops_search.run_search_changed("q", str(git_repo), since="a..b", deps=_deps())
-    assert exc.value.code == "validation"
+    for since in ("a..b", " "):
+        with pytest.raises(OpError) as exc:
+            await ops_search.run_search_changed("q", str(git_repo), since=since, deps=_deps())
+        assert exc.value.code == "invalid_input"
     not_git = tmp_path_factory.mktemp("plain")
     with pytest.raises(OpError) as exc:
-        await ops_search.run_search_changed("q", str(not_git), deps=_deps())
-    assert exc.value.code == "git"
-    assert exc.value.for_mcp().endswith("is not within a git repository")
+        await ops_search.run_search_changed("q", str(not_git), since="HEAD", deps=_deps())
+    assert exc.value.code == "git_error"
 
 
 def test_changed_no_match_message_variants():
-    base = ChangedSearchOpResult("/r", "main", {"a.py"}, candidates=4)
-    assert ops_search.changed_no_match_message(base, "HINT") == (
-        "No matches for this query in the 1 files changed since 'main'.\n\n"
-        "Try a broader query, a different time range, or HINT if the index may be stale."
+    result = ChangedSearchOpResult(path="/r", since="main", changed_files=set(), candidates=4)
+    message = functools.partial(ops_search.changed_no_match_message, result, "HINT")
+    assert message() == "No files changed since 'main'."
+    result.changed_files, result.searched_files = {"a.py"}, 1
+    assert message() == (
+        "No matches in the 1 files changed since 'main'. Try a broader query, a different "
+        "time range, or HINT if the index may be stale."
     )
-    base.post_filtered = True
-    assert "structured filters" in ops_search.changed_no_match_message(base, "HINT")
-    base.pushdown = False
-    message = ops_search.changed_no_match_message(base, "HINT")
-    assert "With more than 500 changed files" in message and "top 4 search results" in message
+    result.post_filtered = True
+    assert "scope: filters" in message() and "top 4 search results" in message()
+    result.pushdown = False
+    assert "With more than 500 changed files" in message()
 
 
 # --------------------------------------------------------------------------- #
@@ -385,7 +486,7 @@ def test_changed_no_match_message_variants():
 async def test_find_similar_falls_back_to_sparse_and_excludes_self(tmp_path):
     embedder = MagicMock()
     embedder.embed_single_cached = AsyncMock(side_effect=EmbeddingServiceError("down"))
-    storage = MagicMock()
+    storage = _storage()
     storage.sparse_only_search = AsyncMock(
         return_value=[_result("same.py", content="CODE"), _result("other.py")]
     )
@@ -399,17 +500,17 @@ async def test_find_similar_falls_back_to_sparse_and_excludes_self(tmp_path):
     )
     storage.hybrid_search.assert_not_called()
     assert [r.path for r in result.results] == ["other.py"]
-    assert "keyword matching only" in result.fallback_warning
+    assert "keyword matching only" in result.warning and "down" in result.warning
 
 
 async def test_find_similar_rejects_empty_code(tmp_path):
     with pytest.raises(OpError) as exc:
         await ops_similar.run_find_similar(" ", str(tmp_path), deps=_deps())
-    assert exc.value.for_mcp() == "Error: Code snippet cannot be empty."
+    assert exc.value.message == "the code snippet cannot be empty"
 
 
 async def test_find_references_tags_definitions(tmp_path):
-    storage = MagicMock()
+    storage = _storage()
     candidates = [
         _result("def.py", name="Widget", content="class Widget: ..."),
         _result("use.py", name="build", content="return Widget()"),
@@ -443,28 +544,29 @@ async def test_list_collections_classifies_entries(tmp_path):
         side_effect=lambda name: {"codebase_path": paths[name]} if name in paths else None
     )
     storage.infer_codebase_path = AsyncMock(return_value=None)
-    result = await ops_collections.run_list_collections(deps=_deps(storage=storage))
-    assert [(e.name, e.state) for e in result.collections] == [
-        ("valid", "valid"),
-        ("missing", "missing"),
-        ("orphan", "orphan"),
+    entries = await ops_collections.run_list_collections(deps=_deps(storage=storage))
+    assert [(e.name, e.path, e.state) for e in entries] == [
+        ("valid", str(tmp_path), "valid"),
+        ("missing", paths["missing"], "missing"),
+        ("orphan", None, "orphan"),
+        ("old", "/x", "retained"),
     ]
-    assert [(e.name, e.path, e.state) for e in result.retained] == [("old", "/x", "retained")]
 
 
 @pytest.mark.parametrize(
-    ("path", "collection_id", "mcp_text"),
+    ("path", "collection_id", "text"),
     [
         ("p", COLLECTION_ID, "not both"),
-        ("", "", "Must provide either"),
-        ("", "csg_bad", "Invalid collection ID format"),
+        ("", "", "needs a path"),
+        (None, None, "needs a path"),
+        ("", "csg_bad", "invalid collection ID"),
     ],
 )
-async def test_delete_collection_validation(path, collection_id, mcp_text):
+async def test_delete_collection_validation(path, collection_id, text):
     with pytest.raises(OpError) as exc:
         await ops_collections.run_delete_collection(path, collection_id, deps=_deps())
-    assert exc.value.code == "validation"
-    assert mcp_text in exc.value.for_mcp()
+    assert exc.value.code == "invalid_input"
+    assert text in exc.value.mcp_message
 
 
 async def test_delete_collection_by_path_and_id(tmp_path):
@@ -473,11 +575,43 @@ async def test_delete_collection_by_path_and_id(tmp_path):
     indexing.delete_by_collection_id = AsyncMock(return_value=False)
     search = MagicMock()
     deps = _deps(indexing=indexing, search=search)
-    by_path = await ops_collections.run_delete_collection(str(tmp_path), deps=deps)
-    assert (by_path.by_id, by_path.deleted, by_path.target) == (False, True, str(tmp_path))
-    search.invalidate_cache.assert_called_once_with(str(tmp_path))
-    by_id = await ops_collections.run_delete_collection(collection_id=COLLECTION_ID, deps=deps)
-    assert (by_id.by_id, by_id.deleted) == (True, False)
+    gone = tmp_path / "deleted"  # its index can still be deleted
+    by_path = await ops_collections.run_delete_collection(str(gone), deps=deps)
+    assert (by_path.by_id, by_path.deleted, by_path.target) == (False, True, str(gone))
+    search.invalidate_cache.assert_called_once_with(str(gone))
+    with pytest.raises(OpError) as exc:
+        await ops_collections.run_delete_collection(collection_id=COLLECTION_ID, deps=deps)
+    assert exc.value.code == "not_found" and COLLECTION_ID in exc.value.message
+    indexing.delete_by_collection_id.assert_awaited_once_with(COLLECTION_ID)
+
+
+@pytest.mark.parametrize("named_by", ["path", "collection_id"])
+async def test_delete_collection_dry_run_deletes_nothing(named_by, tmp_path):
+    indexing = _indexing()
+    storage = _storage()
+    storage.collection_exists = AsyncMock(return_value=True)
+    deps = _deps(indexing=indexing, storage=storage)
+    target = {"path": str(tmp_path), "collection_id": COLLECTION_ID}[named_by]
+    result = await ops_collections.run_delete_collection(
+        **{named_by: target}, dry_run=True, deps=deps
+    )
+    assert (result.target, result.deleted) == (target, False)
+    assert not indexing.delete.called and not indexing.delete_by_collection_id.called
+    storage.collection_exists.return_value = False
+    with pytest.raises(OpError, match="no index found"):
+        await ops_collections.run_delete_collection(**{named_by: target}, dry_run=True, deps=deps)
+
+
+async def test_delete_collection_of_another_identity_is_refused():
+    storage = _storage()
+    storage.owns_collection.return_value = False
+    indexing = _indexing()
+    with pytest.raises(OpError, match="another embedding identity") as exc:
+        await ops_collections.run_delete_collection(
+            collection_id=COLLECTION_ID, deps=_deps(storage=storage, indexing=indexing)
+        )
+    assert exc.value.code == "invalid_input"
+    indexing.delete_by_collection_id.assert_not_called()
 
 
 async def test_cleanup_orphans_deletes_only_confirmed_orphans(tmp_path):
@@ -504,7 +638,7 @@ async def test_retire_generation_value_error_is_validation():
         await ops_collections.run_retire_embedding_generation(
             FINGERPRINT, deps=_deps(indexing=indexing)
         )
-    assert (exc.value.code, exc.value.for_mcp()) == ("validation", "Error: active")
+    assert (exc.value.code, exc.value.message) == ("invalid_input", "active")
 
 
 def test_ops_do_not_reference_the_mcp_frontend():
@@ -594,15 +728,17 @@ async def test_cleanup_dry_run_deletes_nothing(tmp_path):
     indexing.delete_by_collection_id.assert_not_awaited()
 
 
-async def test_cleanup_reverifies_each_orphan_before_deleting():
+async def test_cleanup_reverifies_each_orphan_before_deleting(monkeypatch):
     verdicts = iter(["orphan", "valid"])  # gone at listing, back before deletion
-    classify = AsyncMock(side_effect=lambda storage, name: next(verdicts))
-    storage = MagicMock()
-    storage.list_collections = AsyncMock(return_value=["c"])
+    monkeypatch.setattr(
+        ops_collections,
+        "_classify_for_cleanup",
+        AsyncMock(side_effect=lambda storage, name: next(verdicts)),
+    )
     indexing = _indexing()
     indexing.delete_by_collection_id = AsyncMock(return_value=True)
     result = await ops_collections.run_cleanup_orphans(
-        deps=_deps(storage=storage, indexing=indexing, classify_for_cleanup=classify)
+        deps=_deps(storage=_storage("c"), indexing=indexing)
     )
     assert (result.orphans, result.valid, result.deleted) == ([], ["c"], [])
     indexing.delete_by_collection_id.assert_not_awaited()
@@ -620,7 +756,7 @@ async def test_retire_validates_fingerprint_before_backend(bad):
     with pytest.raises(OpError) as exc:
         await ops_collections.run_retire_embedding_generation(bad, deps=_untouchable_deps())
     assert exc.value.exit_code == 2
-    assert exc.value.for_mcp() == ("Error: fingerprint must be 64 lowercase hexadecimal characters")
+    assert exc.value.message == "fingerprint must be 64 lowercase hexadecimal characters"
 
 
 @pytest.mark.parametrize("query", ['""', '" "', "  "])
@@ -628,11 +764,11 @@ async def test_quote_only_queries_rejected_everywhere(query, tmp_path):
     deps = _untouchable_deps()
     for call in (
         ops_search.run_search_multiple(query, [str(tmp_path)], deps=deps),
-        ops_search.run_search_changed(query, str(tmp_path), deps=deps),
+        ops_search.run_search_changed(query, str(tmp_path), since="HEAD", deps=deps),
     ):
         with pytest.raises(OpError) as exc:
             await call
-        assert exc.value.for_mcp() == "Error: Query cannot be empty."
+        assert exc.value.message.startswith("the query cannot be empty")
 
 
 async def test_search_multiple_rejects_unresolvable_path(tmp_path):
@@ -640,76 +776,317 @@ async def test_search_multiple_rejects_unresolvable_path(tmp_path):
         await ops_search.run_search_multiple(
             "q", [str(tmp_path), "bad\x00path"], deps=_untouchable_deps()
         )
-    assert exc.value.code == "validation" and "(invalid path)" in exc.value.message
+    assert exc.value.code == "invalid_input" and "invalid path" in exc.value.message
 
 
-async def test_multi_workers_contain_path_resolution_errors(monkeypatch, tmp_path):
-    def explode(path):
-        raise OSError("loop in symlinks")
-
-    monkeypatch.setattr(ops_search, "to_abs_path", explode)
-    search = MagicMock()
-    section = await ops_search._grouped_section(
-        "p", "q", "both", 5, None, "text", search, _untouchable_deps(), True
-    )
-    assert section.error is not None and "loop in symlinks" in section.error.message
-    assert (await ops_search._index_one("p", _untouchable_deps()))[2]
-
-
-async def test_global_search_keeps_per_codebase_index_info(tmp_path):
-    async def auto_index(path):
-        return (2, 5, _stats(), "")
-
-    embedder = MagicMock()
-    embedder.embed_single_cached = AsyncMock(return_value=[0.1])
+async def test_global_search_keeps_per_codebase_index_info(tmp_path, monkeypatch):
+    monkeypatch.setattr(query_module, "search_codebase", AsyncMock(return_value=[]))
     result = await ops_search.run_search_multiple(
         "q",
         [str(tmp_path)],
         global_ranking=True,
-        deps=_deps(embedder=embedder, auto_index=auto_index, search_codebase=AsyncMock()),
+        deps=_deps(embedder=_embedder(), indexing=_indexing((2, 5, _stats()))),
     )
-    assert result.indexes[str(tmp_path)].note.startswith("indexed 2 files")
+    assert result.sections[0].index.note.startswith("indexed 2 files")
 
 
 def test_search_service_carries_inferred_language():
-    from mcp_codesearch.services.search_service import SearchService  # noqa: PLC0415
-
     assert SearchService._infer_language("useEffect hook", None) == "typescript"
     assert SearchService._infer_language("useEffect hook", "go") is None
-    assert SearchService._language_hint("go") == (
-        "[Tip: Query suggests go code. Add language='go' for targeted results.]\n\n"
-    )
 
 
-async def test_find_similar_fallback_is_not_logged_by_ops(tmp_path, caplog):
-    embedder = MagicMock()
-    embedder.embed_single_cached = AsyncMock(side_effect=EmbeddingServiceError("down"))
-    storage = MagicMock()
-    storage.sparse_only_search = AsyncMock(return_value=[])
-    vocab = MagicMock()
-    vocab.vectorize_query.return_value = SimpleNamespace(indices=[1], values=[1.0])
-    with caplog.at_level("WARNING"):
-        result = await ops_similar.run_find_similar(
-            "code", str(tmp_path), deps=_deps(storage=storage, embedder=embedder, vocab=vocab)
+async def test_failed_deletions_do_not_stop_a_cleanup(tmp_path):
+    names = ["busy", "vanished", "broken", "fine"]
+    outcomes = {"busy": TimeoutError(), "vanished": False, "broken": OSError(), "fine": True}
+
+    async def delete(name):
+        if isinstance(outcomes[name], Exception):
+            raise outcomes[name]
+        return outcomes[name]
+
+    indexing = _indexing()
+    indexing.delete_by_collection_id = AsyncMock(side_effect=delete)
+    storage = _cleanup_storage({name: str(tmp_path / name) for name in names})
+    with pytest.raises(OpError) as exc:
+        await ops_collections.run_cleanup_orphans(deps=_deps(storage=storage, indexing=indexing))
+    assert indexing.delete_by_collection_id.await_count == 4
+    assert exc.value.code == "index_error"
+    assert "failed to delete 3 orphaned collection(s), deleted 1" in exc.value.message
+    for reason in ("busy: lock timeout", "vanished: not found", "broken: OSError"):
+        assert reason in exc.value.message
+
+
+async def test_failed_vocabulary_repair_is_an_error():
+    indexing = _indexing()
+    stats = VocabularyRepairStats(collections_checked=3, failures=["c: boom"])
+    indexing.repair_vocabulary = AsyncMock(return_value=stats)
+    with pytest.raises(OpError, match=r"repair failed for 1 of 4 collection\(s\): c: boom"):
+        await ops_indexing.run_repair_vocabulary(repair=True, deps=_deps(indexing=indexing))
+
+
+# --------------------------------------------------------------------------- #
+# Codebase roots
+# --------------------------------------------------------------------------- #
+
+
+@pytest.fixture
+def tree(tmp_path, monkeypatch):
+    """A repository with subdirectories and a nested repository, and a plain directory."""
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    for name in ("repo/.git", "repo/src/app", "repo/vendor", "repo/nested/.git", "repo/nested/lib"):
+        (tmp_path / name).mkdir(parents=True)
+    (tmp_path / "repo" / ".gitignore").write_text("vendor/\n")
+    (tmp_path / "plain" / "sub").mkdir(parents=True)
+    # A linked work tree has a file in place of the directory.
+    (tmp_path / "linked" / "src").mkdir(parents=True)
+    (tmp_path / "linked" / ".git").write_text("gitdir: elsewhere\n")
+    return tmp_path
+
+
+@pytest.mark.parametrize("path", [None, ".", "./"])
+@pytest.mark.parametrize(
+    ("cwd", "root"),
+    [
+        ("repo", "repo"),
+        ("repo/src/app", "repo"),
+        ("repo/nested/lib", "repo/nested"),
+        ("linked/src", "linked"),
+        ("plain/sub", "plain/sub"),
+    ],
+)
+def test_default_root_is_the_enclosing_repository(cwd, root, path, tree, monkeypatch):
+    monkeypatch.chdir(tree / cwd)
+    assert resolve_root(path) == str(tree / root)
+
+
+def test_other_paths_are_taken_as_given(tree, monkeypatch):
+    monkeypatch.chdir(tree / "repo")
+    assert resolve_root("src") == str(tree / "repo/src")
+    assert resolve_root(str(tree / "repo/src/app")) == str(tree / "repo/src/app")
+    (tree / "home").mkdir()
+    assert resolve_root("~") == str(tree / "home")
+
+
+def test_repository_in_the_home_directory_is_not_a_codebase(tree, monkeypatch):
+    """It holds dotfiles. Indexing it for any directory below would take in everything."""
+    project = tree / "home" / "project"
+    project.mkdir(parents=True)
+    (tree / "home" / ".git").mkdir()
+    monkeypatch.chdir(project)
+    assert resolve_root(".") == str(project)
+
+
+async def test_home_directory_within_a_repository_changes_nothing(tree, monkeypatch):
+    """Sandboxes and CI jobs can have one there."""
+    monkeypatch.setenv("HOME", str(tree / "repo" / ".home"))
+    monkeypatch.chdir(tree / "repo" / "src")
+    assert resolve_root(".") == str(tree / "repo")
+    scope = await resolve_scope("app", _deps(storage=_storage(tree / "repo")))
+    assert scope == Scope(str(tree / "repo"), "src/app")
+
+
+@pytest.mark.parametrize("path", ["", "  ", "missing", "bad\x00path"])
+def test_unusable_paths_are_invalid_input(path):
+    with pytest.raises(OpError) as exc:
+        resolve_root(path)
+    assert exc.value.code == "invalid_input"
+
+
+@pytest.mark.parametrize(
+    ("indexed", "path", "root", "prefix"),
+    [
+        # A plain subdirectory is searched through the index that has it already.
+        (["repo"], "repo/src", "repo", "src"),
+        (["repo"], "repo/src/app", "repo", "src/app"),
+        (["repo", "repo/src"], "repo/src/app", "repo/src", "app"),
+        # An index of its own comes first, and without any, one is created as before.
+        (["repo", "repo/src"], "repo/src", "repo/src", ""),
+        ([], "repo/src", "repo/src", ""),
+        (["repo"], "repo", "repo", ""),
+        # A nested repository is a codebase of its own, also for what is in it.
+        (["repo"], "repo/nested", "repo/nested", ""),
+        (["repo"], "repo/nested/lib", "repo/nested/lib", ""),
+        (["repo", "repo/nested"], "repo/nested/lib", "repo/nested", "lib"),
+        # The index of the repository leaves out what its ignore rules do.
+        (["repo"], "repo/vendor", "repo/vendor", ""),
+        # Outside of a repository, any indexed parent will do.
+        (["plain"], "plain/sub", "plain", "sub"),
+        (["linked"], "linked/src", "linked", "src"),
+        (["repo"], "plain/sub", "plain/sub", ""),
+    ],
+)
+async def test_scope_reuses_the_index_of_a_parent(indexed, path, root, prefix, tree):
+    storage = _storage(*(tree / name for name in indexed))
+    scope = await resolve_scope(str(tree / path), _deps(storage=storage))
+    assert scope == Scope(str(tree / root), prefix)
+
+
+async def test_repository_root_needs_no_lookup(tree, monkeypatch):
+    monkeypatch.chdir(tree / "repo" / "src")
+    assert await resolve_scope(None, _untouchable_deps()) == Scope(str(tree / "repo"))
+
+
+@pytest.mark.parametrize("user_prefix", [None, "app", "./app/"])
+async def test_every_search_is_limited_to_the_subdirectory(user_prefix, tree, monkeypatch):
+    storage = _storage(tree / "repo")
+    hits = [_result(p, content="uses Widget") for p in ("src/app/a.py", "srcs/b.py", "c.py")]
+    storage.hybrid_search = AsyncMock(return_value=hits)
+    storage.exact_match_search = AsyncMock(return_value=hits[:1])
+    search = MagicMock()
+    search.search = AsyncMock(return_value=SearchResponse())
+    indexing = _indexing()
+    deps = _deps(storage=storage, search=search, indexing=indexing, embedder=_embedder())
+    src = str(tree / "repo" / "src")
+
+    found = await ops_search.run_code_search("q", src, path_prefix=user_prefix, deps=deps)
+    assert (found.path, found.prefix) == (str(tree / "repo"), "src")
+    query = search.search.await_args.args[0]
+    assert query.path == str(tree / "repo")
+    assert query.path_prefix == ("src/app" if user_prefix else "src")
+
+    similar = await ops_similar.run_find_similar("code", src, deps=deps)
+    assert [r.path for r in similar.results] == ["src/app/a.py"] and similar.prefix == "src"
+    assert storage.hybrid_search.await_args.kwargs["path_text_tokens"] == ["src"]
+
+    refs = await ops_similar.run_find_references("Widget", src, deps=deps)
+    assert refs.prefix == "src"
+    admits = storage.exact_match_search.await_args.kwargs["path_predicate"]
+    assert admits("src/app/a.py") and not admits("srcs/b.py")
+
+    # Only the index of the repository was updated; none was made for the subdirectory.
+    assert {call.args[0] for call in indexing.index.await_args_list} == {str(tree / "repo")}
+
+
+@pytest.mark.parametrize(
+    "prefix",
+    [
+        "..",
+        "../",
+        "../tests",
+        "/..",
+        "/../tests",
+        "app/../../tests",
+        "{repo}",
+        "{repo}/tests",
+        "{repo}/src/../tests",
+        "{repo}/srcs",
+    ],
+)
+@pytest.mark.parametrize("since", [None, "HEAD"])
+async def test_prefix_cannot_lead_out_of_the_searched_directory(prefix, since, tree):
+    """It used to widen the search to the whole index of the parent."""
+    options = {"path_prefix": prefix.format(repo=tree / "repo")}
+    run = ops_search.run_code_search
+    if since:
+        run, options["since"] = ops_search.run_search_changed, since
+    indexing = _indexing()
+    deps = _deps(storage=_storage(tree / "repo"), indexing=indexing)
+    with pytest.raises(OpError, match=f"leads out of {tree}/repo/src$") as exc:
+        await run("q", str(tree / "repo" / "src"), **options, deps=deps)
+    assert exc.value.code == "invalid_input"
+    assert not indexing.index.called
+
+
+@pytest.mark.parametrize(
+    ("scope", "prefix", "expected"),
+    [
+        ("", None, ""),
+        ("", " ", ""),
+        ("", "./", ""),
+        ("", "/", ""),
+        ("", "{root}", ""),
+        ("", "src//app/../lib/", "src/lib"),
+        ("", "/src/", "src"),
+        ("", "{root}/src/a.py", "src/a.py"),
+        ("", "{root}itory/src", "{root}itory/src"),  # not in the codebase
+        ("src", None, "src"),
+        ("src", "/", "src"),
+        ("src", "app", "src/app"),
+        ("src", "/app", "src/app"),
+        ("src", "src", "src/src"),
+        ("src", "app/..", "src"),
+        ("src", "{root}/src/app", "src/app"),
+        ("src", "{link}/src/app", "src/app"),
+    ],
+)
+def test_prefix_is_relative_to_the_searched_directory(scope, prefix, expected, tmp_path):
+    root = tmp_path / "repo"
+    (root / "src").mkdir(parents=True)
+    (tmp_path / "link").symlink_to(root)
+    names = {"root": root, "link": tmp_path / "link"}
+    given = prefix and prefix.format(**names)
+    expected = expected.format(**names).lstrip("/")
+    assert prefix_in(Scope(str(root), scope), given) == expected
+
+
+@pytest.mark.parametrize(
+    ("indexed", "path", "root", "prefix"),
+    [
+        (["home"], "home/project", "home/project", ""),
+        (["."], "home/project", "home/project", ""),  # above the home directory
+        (["home", "home/project"], "home/project/sub", "home/project", "sub"),
+        (["home"], "home", "home", ""),  # asked for by name
+    ],
+)
+@pytest.mark.parametrize("linked", [False, True])
+async def test_an_index_of_the_home_directory_is_not_reused(
+    indexed, path, root, prefix, linked, tmp_path, monkeypatch
+):
+    """Updating it for one directory would index everything in the home directory."""
+    (tmp_path / "home" / "project" / "sub").mkdir(parents=True)
+    (tmp_path / "link").symlink_to(tmp_path / "home")
+    monkeypatch.setenv("HOME", str(tmp_path / ("link" if linked else "home")))
+    storage = _storage(*((tmp_path / name).resolve() for name in indexed))
+    scope = await resolve_scope(str(tmp_path / path), _deps(storage=storage))
+    assert scope == Scope(str(tmp_path / root), prefix)
+
+
+async def test_indexing_a_subdirectory_makes_it_a_root(tree):
+    """An explicit command decides what the roots are, also inside an indexed codebase."""
+    indexing = _indexing()
+    deps = _deps(storage=_storage(tree / "repo"), indexing=indexing)
+    result = await ops_indexing.run_index(str(tree / "repo" / "src"), deps=deps)
+    assert result.path == str(tree / "repo" / "src")
+    indexing.get_status = AsyncMock(return_value={})
+    await ops_indexing.run_index_status(str(tree / "repo" / "src"), deps=deps)
+    indexing.get_status.assert_awaited_once_with(str(tree / "repo"))
+
+
+async def test_deleting_a_subdirectory_spares_the_index_of_its_parent(tree):
+    indexing = _indexing()
+    indexing.delete = AsyncMock(return_value=False)
+    with pytest.raises(OpError, match="no index found for .*/repo/src$"):
+        await ops_collections.run_delete_collection(
+            str(tree / "repo/src"), deps=_deps(storage=_storage(tree / "repo"), indexing=indexing)
         )
-    assert result.fallback_warning and not caplog.records
+    indexing.delete.assert_awaited_once_with(str(tree / "repo/src"))
 
 
-async def test_tool_modules_patch_changed_files_seam(monkeypatch, tmp_path):
-    from mcp_codesearch.tools import search as search_tools  # noqa: PLC0415
-
-    monkeypatch.setattr(search_tools, "_changed_files_since", lambda *a: (set(), ""))
-    out = await search_tools.code_search("q", path=str(tmp_path), since="HEAD~10")  # not a git repo
-    assert out == "No files changed since 'HEAD~10'."
+# --------------------------------------------------------------------------- #
+# Truncation
+# --------------------------------------------------------------------------- #
 
 
-async def test_tool_modules_patch_cleanup_classifier_seam(monkeypatch):
-    from mcp_codesearch.tools import collections as collection_tools  # noqa: PLC0415
+@pytest.mark.parametrize(("found", "truncated"), [(2, False), (3, False), (4, True)])
+async def test_similar_and_references_say_whether_there_is_more(found, truncated, tmp_path):
+    storage = _storage()
+    hits = [_result(f"{i}.py", content="uses Widget") for i in range(found)]
+    storage.hybrid_search = AsyncMock(return_value=hits)
+    storage.exact_match_search = AsyncMock(return_value=hits)
+    deps = _deps(storage=storage, embedder=_embedder())
+    similar = await ops_similar.run_find_similar("code", str(tmp_path), limit=3, deps=deps)
+    refs = await ops_similar.run_find_references("Widget", str(tmp_path), limit=3, deps=deps)
+    for result in (similar, refs):
+        assert len(result.results) == min(found, 3) and result.truncated is truncated
 
-    storage = MagicMock()
-    storage.list_collections = AsyncMock(return_value=["c"])
-    monkeypatch.setattr(collection_tools, "get_storage", AsyncMock(return_value=storage))
-    monkeypatch.setattr(collection_tools, "_classify_for_cleanup", AsyncMock(return_value="skip"))
-    out = await collection_tools.manage_collections(action="cleanup", dry_run=False)
-    assert out.startswith("No orphaned collections found. 0 collection(s)")
-    assert "1 collection(s) skipped" in out
+
+async def test_references_are_truncated_if_the_scan_was(tmp_path):
+    """The definitions that fill the pool are dropped, so usages can be missing."""
+    storage = _storage()
+    pool = [_result(f"{i}.py", name="Widget") for i in range(9)]
+    storage.exact_match_search = AsyncMock(return_value=pool)
+    refs = await ops_similar.run_find_references(
+        "Widget", str(tmp_path), limit=2, deps=_deps(storage=storage)
+    )
+    assert storage.exact_match_search.await_args.kwargs["limit"] == len(pool)
+    assert refs.results == [] and refs.truncated

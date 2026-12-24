@@ -1,14 +1,17 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import sys
 from pathlib import Path
+from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 from mcp import Client
 from mcp.client.stdio import StdioServerParameters, stdio_client
 from mcp.server import MCPServer
 from mcp.types import TextContent
+from vector_core.mcp import verify_tools_registered
 
 from mcp_codesearch import __version__
 from mcp_codesearch.progress import ToolProgressMiddleware
@@ -26,11 +29,22 @@ TOOLS = {
 
 
 async def assert_safe_tool_dispatch(client: Client) -> None:
-    result = await client.call_tool("code_search", {"query": ""})
+    """Bad input has the same form whether the tool or already the server rejects it."""
+    for tool, arguments, text in (
+        ("code_search", {"query": ""}, "query cannot be empty"),
+        ("code_search", {}, "invalid arguments for code_search: query: Field required"),
+        ("code_search", {"query": "x", "mode": "all"}, "mode: Input should be 'file', 'chunk' or"),
+        ("code_search", {"limit": "many"}, "query: Field required; limit: Input should be a valid"),
+        ("code_search", {"query": "x", "pathPrefix": "src"}, "unknown pathPrefix; the parameters"),
+        ("search", {"query": "x"}, "unknown tool search"),
+    ):
+        result = await client.call_tool(tool, arguments)
 
-    assert not result.is_error
-    assert isinstance(result.content[0], TextContent)
-    assert "Query cannot be empty" in result.content[0].text
+        assert result.is_error
+        assert isinstance(result.content[0], TextContent)
+        assert json.loads(result.content[0].text) == result.structured_content
+        error = result.structured_content["error"]
+        assert error["code"] == "invalid_input" and text in error["message"]
 
 
 def test_server_uses_public_sdk_v2_metadata() -> None:
@@ -38,6 +52,99 @@ def test_server_uses_public_sdk_v2_metadata() -> None:
     assert mcp.name == "codesearch"
     assert mcp.version == __version__
     assert len(EXPECTED_TOOLS) == len(TOOLS) and set(EXPECTED_TOOLS) == TOOLS
+
+
+def _schema_titles(schema: object, *, properties: bool = False) -> list[str]:
+    """Titles anywhere in a JSON schema, except for a property of that name."""
+    if isinstance(schema, list):
+        return [title for item in schema for title in _schema_titles(item)]
+    if not isinstance(schema, dict):
+        return []
+    found = [str(schema["title"])] if "title" in schema and not properties else []
+    for key, value in schema.items():
+        found += _schema_titles(value, properties=key == "properties" and not properties)
+    return found
+
+
+@pytest.mark.asyncio
+async def test_registered_tools_are_described_accurately_and_briefly() -> None:
+    verify_tools_registered(mcp, EXPECTED_TOOLS, "mcp-codesearch")
+    async with Client(mcp, cache=None) as client:
+        tools = {tool.name: tool for tool in (await client.list_tools()).tools}
+    assert set(tools) == TOOLS
+
+    hints = {name: tool.annotations for name, tool in tools.items()}
+    read_only = {"code_search", "find_similar", "find_references", "index_status"}
+    assert {name for name, hint in hints.items() if hint.read_only_hint} == read_only
+    assert {name for name, hint in hints.items() if hint.destructive_hint} == {"manage_collections"}
+    assert hints["index_codebase"].destructive_hint is False  # it only replaces derived data
+    assert not any(hint.open_world_hint for hint in hints.values())
+
+    for tool in tools.values():
+        # An output schema makes the server send every result twice.
+        assert tool.output_schema is None
+        assert _schema_titles(tool.input_schema) == []
+    for syntax in ("fn:", "file:", "scope:", "HEAD~10", "2026-12-01", "3.days.ago"):
+        assert syntax in tools["code_search"].description
+
+
+@pytest.mark.asyncio
+async def test_results_are_sent_once_and_failures_marked(monkeypatch) -> None:
+    found = AsyncMock(return_value=[])
+    monkeypatch.setattr("mcp_codesearch.ops.collections.run_list_collections", found)
+    async with Client(mcp, cache=None) as client:
+        result = await client.call_tool("manage_collections", {})
+        assert not result.is_error and result.structured_content is None
+        assert [block.text for block in result.content] == ["No codebases indexed yet."]
+
+        found.side_effect = TimeoutError()
+        result = await client.call_tool("manage_collections", {})
+    assert result.is_error
+    assert result.structured_content == {
+        "error": {"code": "internal_error", "message": "TimeoutError"}
+    }
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("tool", "arguments"),
+    [
+        ("index_codebase", {"path": "/repo", "dryRun": True}),
+        ("index_codebase", {"path": "/repo", "force": True, "dry-run": True}),
+        ("manage_collections", {"action": "delete", "path": "/repo", "dryRun": True}),
+        ("manage_collections", {"action": "cleanup", "dry_run": False, "preview": True}),
+    ],
+)
+async def test_misspelled_argument_does_not_run_the_tool(monkeypatch, tool, arguments) -> None:
+    """The SDK ignores it, so the tool would do what it was only asked to show."""
+    run = AsyncMock()
+    for operation in (
+        "indexing.run_index",
+        "collections.run_delete_collection",
+        "collections.run_cleanup_orphans",
+    ):
+        monkeypatch.setattr(f"mcp_codesearch.ops.{operation}", run)
+    async with Client(mcp, cache=None) as client:
+        result = await client.call_tool(tool, arguments)
+    assert result.is_error and not run.called
+    error = result.structured_content["error"]
+    assert error["code"] == "invalid_input"
+    assert f"unknown {list(arguments)[-1]}; the parameters are " in error["message"]
+    assert "dry_run" in error["message"]
+
+
+@pytest.mark.asyncio
+async def test_failure_of_the_server_itself_is_marked(monkeypatch) -> None:
+    """A tool returns its own errors, but the SDK still has to convert the result."""
+    monkeypatch.setattr(
+        "mcp.server.mcpserver.utilities.func_metadata.FuncMetadata.convert_result",
+        MagicMock(side_effect=TypeError("cannot convert")),
+    )
+    async with Client(mcp, cache=None) as client:
+        result = await client.call_tool("code_search", {"query": ""})
+    assert result.is_error
+    error = result.structured_content["error"]
+    assert error["code"] == "internal_error" and "cannot convert" in error["message"]
 
 
 def test_progress_middleware_rejects_nonpositive_interval() -> None:

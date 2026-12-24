@@ -12,7 +12,6 @@ import pytest
 from qdrant_client.models import Distance, VectorParams
 from vector_core import EmbeddingClient, GlobalVocabulary
 
-from mcp_codesearch import helpers
 from mcp_codesearch.indexer.chunker import (
     build_chunk_vocabulary_text,
 )
@@ -371,27 +370,6 @@ class TestIndexGuardBranch:
         )
 
 
-class TestAutoIndexDimMismatchSurface:
-    """auto_index turns a dim mismatch into an actionable force_reindex message."""
-
-    async def test_maps_dim_mismatch_to_force_reindex_hint(self, monkeypatch):
-        svc = MagicMock()
-        svc.index = AsyncMock(
-            side_effect=EmbeddingDimMismatchError("codesearch_abc", expected=4096, actual=768)
-        )
-
-        async def fake_get_indexing_service():
-            return svc
-
-        monkeypatch.setattr(helpers, "get_indexing_service", fake_get_indexing_service)
-
-        files, chunks, stats, error = await helpers.auto_index("/home/user/proj")
-
-        assert (files, chunks, stats) == (0, 0, None)
-        assert "index_codebase(" in error and "force=True)" in error
-        assert "different embedding model" in error
-
-
 class TestVerifyEmbeddingModel:
     """Reusing a collection recorded under a different embedding model is
     refused even when dimensions match; unknown provenance also blocks."""
@@ -526,32 +504,6 @@ class TestIndexBranchInvokesModelGuard:
         args = service._verify_embedding_model.await_args.args
         assert args[1] == str(Path("/proj").resolve())
         assert result == (0, 0, None)
-
-
-class TestAutoIndexModelMismatchSurface:
-    """auto_index turns a model mismatch into an actionable force_reindex message."""
-
-    async def test_maps_model_mismatch_to_force_reindex_hint(self, monkeypatch):
-        svc = MagicMock()
-        svc.index = AsyncMock(
-            side_effect=EmbeddingModelMismatchError(
-                "codesearch_abc",
-                expected="Qwen3-Embedding-8B",
-                actual="bge-large-en",
-            )
-        )
-
-        async def fake_get_indexing_service():
-            return svc
-
-        monkeypatch.setattr(helpers, "get_indexing_service", fake_get_indexing_service)
-
-        files, chunks, stats, error = await helpers.auto_index("/home/user/proj")
-
-        assert (files, chunks, stats) == (0, 0, None)
-        assert "index_codebase(" in error and "force=True)" in error
-        assert "different embedding model" in error
-        assert "meaningless" in error
 
 
 class TestEmbeddingDeploymentGuard:
@@ -938,65 +890,3 @@ class TestStoredVocabularyText:
         assert "tail_only_token" in vocabulary_text
         assert build_chunk_vocabulary_text(chunk.content, chunk.imports).endswith("tail_only_token")
         assert IndexingService._chunk_embedding_text(chunk).endswith("tail_only_token")
-
-    async def test_get_stored_content_paginates_past_1000_points(self):
-        storage = QdrantStorage()
-        client = MagicMock()
-        first_page = [
-            SimpleNamespace(payload={"type": "chunk", "content": f"chunk {i}", "imports": []})
-            for i in range(1000)
-        ]
-        last_page = [
-            SimpleNamespace(payload={"type": "chunk", "content": "chunk 1000", "imports": []})
-        ]
-        client.scroll = AsyncMock(side_effect=[(first_page, "next-page"), (last_page, None)])
-        storage._get_client = AsyncMock(return_value=client)
-
-        texts = await storage.get_stored_content_for_path("collection", "large.py")
-
-        assert len(texts) == 1001
-        assert texts[-1] == "chunk 1000"
-        assert client.scroll.await_count == 2
-        assert client.scroll.await_args_list[1].kwargs["offset"] == "next-page"
-
-    async def test_stored_content_is_not_retruncated_during_removal(self):
-        storage = QdrantStorage()
-        client = MagicMock()
-        stored_content = "x" * (settings.max_payload_content_chars + 1) + " retained_tail"
-        client.scroll = AsyncMock(
-            return_value=(
-                [
-                    SimpleNamespace(
-                        payload={
-                            "type": "chunk",
-                            "content": stored_content,
-                            "imports": ["example.module"],
-                        }
-                    )
-                ],
-                None,
-            )
-        )
-        storage._get_client = AsyncMock(return_value=client)
-
-        texts = await storage.get_stored_content_for_path("collection", "older.py")
-
-        assert texts == ["Uses: example.module\n\n" + stored_content]
-
-    async def test_legacy_chunk_without_imports_degrades_to_raw_content(self, caplog):
-        storage = QdrantStorage()
-        client = MagicMock()
-        client.scroll = AsyncMock(
-            return_value=(
-                [SimpleNamespace(payload={"type": "chunk", "content": "legacy body"})],
-                None,
-            )
-        )
-        storage._get_client = AsyncMock(return_value=client)
-
-        with caplog.at_level("WARNING", logger="mcp_codesearch.storage.qdrant"):
-            texts = await storage.get_stored_content_for_path("collection", "legacy.py")
-
-        assert texts == ["legacy body"]
-        assert "legacy chunk point" in caplog.text
-        assert "may omit import or truncated-content tokens" in caplog.text

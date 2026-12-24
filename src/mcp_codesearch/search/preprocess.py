@@ -2,16 +2,9 @@
 
 from __future__ import annotations
 
-import functools
 import re
 
 from pydantic import BaseModel, Field
-
-
-@functools.lru_cache(maxsize=64)
-def _compile_exclude_regex(exclude_tuple: tuple[str, ...]) -> re.Pattern[str]:
-    """Compile exclude paths regex with caching for performance."""
-    return re.compile("|".join(re.escape(e) for e in exclude_tuple))
 
 # Code-aware synonym mappings
 CODE_SYNONYMS: dict[str, list[str]] = {
@@ -157,27 +150,11 @@ class ParsedQuery(BaseModel):
     function_name: str | None = None
     class_name: str | None = None
     file_pattern: str | None = None
-    path_prefix: str | None = None
+    path_prefix: str | None = None  # path:X, which matches part of the directories
     chunk_type: str | None = None  # function, class, etc.
     exclude_paths: list[str] = Field(default_factory=list)
     inferred_language: str | None = None  # Auto-detected from query hints
     scope: str | None = None  # Scope filter: function, class, test, impl (non-test)
-
-    # Cached compiled regex for exclude_paths (set lazily)
-    _exclude_paths_regex: re.Pattern[str] | None = None
-
-    model_config = {"arbitrary_types_allowed": True}
-
-    def get_exclude_paths_regex(self) -> re.Pattern[str] | None:
-        """Get compiled regex for exclude_paths filtering (cached globally)."""
-        if not self.exclude_paths:
-            return None
-        if self._exclude_paths_regex is None:
-            # Use module-level LRU cache for cross-instance reuse
-            self._exclude_paths_regex = _compile_exclude_regex(
-                tuple(self.exclude_paths)
-            )
-        return self._exclude_paths_regex
 
 
 # Language inference patterns: (regex pattern, language)
@@ -313,7 +290,7 @@ def parse_query(query: str) -> ParsedQuery:
       - function:name, fn:name, def:name, method:name
       - class:name, cls:name, type:name
       - file:pattern
-      - path:prefix
+      - path:part of the directories
       - -path:exclude (negative)
 
     Example: "function:processData error handling"
@@ -347,7 +324,7 @@ def parse_query(query: str) -> ParsedQuery:
         result.exclude_paths.append(match.group(1))
     remaining = re.sub(r'-path:\S+', '', remaining, flags=re.I)
 
-    # path:prefix (after -path: to avoid matching inside -path:xxx)
+    # path:part (after -path: to avoid matching inside -path:xxx)
     match = re.search(r'\bpath:(\S+)', remaining, re.I)
     if match:
         result.path_prefix = match.group(1)

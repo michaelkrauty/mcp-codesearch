@@ -42,7 +42,9 @@ class FakeEmbedder:
             max_text_chars=identity.max_text_chars,
         ).split_text
 
-    async def embed_all(self, texts: list[str], *, role: str) -> list[list[float]]:
+    async def embed_all(
+        self, texts: list[str], *, role: str, retry_timeout: float | None = None
+    ) -> list[list[float]]:
         assert role == "document"
         return [
             [
@@ -218,7 +220,10 @@ async def test_return_to_retained_generation_reconciles_edits_and_deletions(
     files, _chunks, stats = await returned.index(str(root))
     assert files == 2 and stats.was_incremental
     name_a = returned._storage.collection_name(str(root))
-    assert set(await returned._storage.get_indexed_files(name_a)) == {"keep.py", "added.py"}
+    assert set(await returned._storage.get_indexed_files_metadata(name_a)) == {
+        "keep.py",
+        "added.py",
+    }
     stored = await snapshot(client, name_a)
     contents = " ".join(payload.get("content", "") for payload, _vector in stored.values())
     assert "updated_longer" in contents and "brand_new" in contents

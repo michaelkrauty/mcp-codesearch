@@ -3,20 +3,20 @@
 from __future__ import annotations
 
 import fnmatch
-import json
 import logging
 import re
 from collections.abc import Callable
 from dataclasses import dataclass
 from enum import Enum, auto
 from pathlib import Path
-from typing import Literal
+from typing import Any, Literal
 
 __all__ = [
     "DenseQueryPreparation",
     "QueryPlan",
     "QueryType",
-    "format_results",
+    "path_filter",
+    "path_pushdown_tokens",
     "prepare_dense_query",
     "prepare_sparse_query",
     "search_codebase",
@@ -66,7 +66,6 @@ class QueryPlan(BaseModel):
     search_text: str  # Text for embedding/semantic search
     name_filter: str | None  # Function/class name to filter on
     skip_embedding: bool  # Can skip expensive embedding generation
-    use_exact_first: bool  # Prioritize exact match search
 
 
 @dataclass(frozen=True)
@@ -75,6 +74,16 @@ class DenseQueryPreparation:
 
     vector: list[float] | None = None
     degraded_reason: str | None = None
+
+    @property
+    def warning(self) -> str:
+        """What to tell the reader of results found without this vector."""
+        return keyword_only_warning(self.degraded_reason) if self.degraded_reason else ""
+
+
+def keyword_only_warning(reason: object) -> str:
+    """Say that the embedding service could not be used, and what that means."""
+    return f"results use keyword matching only, as the embedding service is unavailable: {reason}"
 
 
 def _plan_query(query: str, parsed: ParsedQuery) -> QueryPlan:
@@ -100,7 +109,6 @@ def _plan_query(query: str, parsed: ParsedQuery) -> QueryPlan:
             search_text=query.strip('" '),
             name_filter=None,
             skip_embedding=True,
-            use_exact_first=True,
         )
 
     if has_name_filter and not has_semantic_text:
@@ -111,7 +119,6 @@ def _plan_query(query: str, parsed: ParsedQuery) -> QueryPlan:
             search_text=name or "",  # Use name for any text matching
             name_filter=name,
             skip_embedding=True,
-            use_exact_first=True,
         )
 
     if has_name_filter and has_semantic_text:
@@ -121,7 +128,6 @@ def _plan_query(query: str, parsed: ParsedQuery) -> QueryPlan:
             search_text=parsed.text or query,
             name_filter=parsed.function_name or parsed.class_name,
             skip_embedding=False,
-            use_exact_first=True,  # Name lookup first
         )
 
     # Default: pure semantic search
@@ -130,7 +136,6 @@ def _plan_query(query: str, parsed: ParsedQuery) -> QueryPlan:
         search_text=parsed.text or query,
         name_filter=None,
         skip_embedding=False,
-        use_exact_first=False,
     )
 
 
@@ -165,55 +170,34 @@ def prepare_sparse_query(
 
 
 def _apply_path_boost(results: list[SearchResult]) -> list[SearchResult]:
-    """Apply path-based score boosting to results.
+    """Prefer source code to tests, and both to vendored and generated code.
 
-    Uses additive adjustments (not multiplicative) to prevent score inversion.
-    Total adjustment is capped at PATH_BOOST_MAX in either direction.
+    Adds the path preferences of the settings, bounded by PATH_BOOST_MAX, and
+    sorts by the result. They are sized for scores whose best semantic hit is 1:
+    raw RRF scores, at most 0.03, would be sorted by path alone.
 
-    Scores are NOT clamped to an upper bound here: exact-match search
-    deliberately produces tiered scores above 1.0 (name=3.0, summary=2.0,
-    content=1.0), and clamping would collapse those tiers into a tie before
-    the sort below. _normalize_scores maps everything to [0, 1] afterwards.
+    Scores are NOT clamped to an upper bound here: exact matches have tiers above
+    1.0 (see _merge_results), which clamping would collapse into a tie before the
+    sort. _normalize_scores maps everything to [0, 1] afterwards.
     """
     for result in results:
-        path_lower = result.path.lower()
-        adjustment = 0.0
-
-        for pattern, delta in PATH_BOOST_PATTERNS.items():
-            if pattern in path_lower:
-                adjustment += delta
-
-        # Cap adjustment to prevent extreme score changes
-        adjustment = max(-PATH_BOOST_MAX, min(PATH_BOOST_MAX, adjustment))
-
-        # Apply additive adjustment, keeping scores non-negative
-        result.score = max(0.0, result.score + adjustment)
-
-    # Re-sort by adjusted score
+        path = result.path.lower()
+        boost = sum(delta for pattern, delta in PATH_BOOST_PATTERNS.items() if pattern in path)
+        result.score = max(0.0, result.score + max(-PATH_BOOST_MAX, min(PATH_BOOST_MAX, boost)))
     return sorted(results, key=lambda r: r.score, reverse=True)
 
 
 def _normalize_scores(results: list[SearchResult]) -> list[SearchResult]:
     """
-    Normalize all scores to 0-1 range.
+    Scale scores so that the best one is 1.
 
-    This ensures consistent score interpretation across different search methods:
-    - RRF fusion typically produces scores in 0.2-0.5 range
-    - Exact match produces scores in 1.0-3.0 range
-    - Path boosting can further skew scores
-
-    After normalization, scores are directly comparable and 1.0 = best match.
+    The searches score on different scales: RRF adds up fractions such as 1/61,
+    keyword search alone reaches any size, and exact matches count 1 to 3.
     """
-    if not results:
-        return results
-
-    max_score = max(r.score for r in results)
-    if max_score <= 0:
-        return results
-
-    for r in results:
-        r.score = r.score / max_score
-
+    best = max((r.score for r in results), default=0.0)
+    if best > 0:
+        for r in results:
+            r.score /= best
     return results
 
 
@@ -252,75 +236,73 @@ def _is_test_result(result: SearchResult) -> bool:
     return bool(result.name and _TEST_WORDS & _word_tokens(result.name))
 
 
-def _filter_by_parsed_query(  # noqa: PLR0912
+def path_filter(parsed: ParsedQuery, prefix: str = "") -> Callable[[str], bool] | None:
+    """Combine every path constraint of a search into one test, or None without any.
+
+    - ``prefix`` is a real path prefix of whole components: ``src`` admits
+      ``src/a.py``, but neither ``lib/mysrc/b.py`` nor ``src_helpers/c.py``
+    - ``path:X`` matches part of the directories: ``path:code`` admits
+      ``src/mcp_codesearch/a.py``, and ``path:app/mod`` admits ``src/app/model/b.py``
+    - ``-path:X`` excludes paths containing X
+    - ``file:X`` is a glob for the file name, ignoring case
+    """
+    tests: list[Callable[[str], bool]] = []
+    if prefix:
+        tests.append(lambda path: path == prefix or path.startswith(f"{prefix}/"))
+    if parsed.path_prefix:
+        part = parsed.path_prefix.strip("/")
+        if "/" in part:
+            tests.append(lambda path: f"/{part}" in f"/{path}")
+        else:
+            tests.append(lambda path: part in path.rpartition("/")[0])
+    if excluded := parsed.exclude_paths:
+        tests.append(lambda path: not any(part in path for part in excluded))
+    if parsed.file_pattern:
+        glob = parsed.file_pattern.lower()
+        tests.append(lambda path: fnmatch.fnmatchcase(path.rpartition("/")[2].lower(), glob))
+    return (lambda path: all(test(path) for test in tests)) if tests else None
+
+
+async def path_pushdown_tokens(
+    storage: QdrantStorage, collection: str, *patterns: str | None
+) -> list[str]:
+    """Extract words that the path of every match contains, for retrieval to filter by.
+
+    Takes prefixes and ``file:`` globs. The words are a guaranteed superset
+    prefilter (see file_pattern_pushdown_tokens): constraining retrieval by them
+    cannot drop a match, while path_filter keeps the precise semantics. Words that
+    are not ASCII are left out, as Qdrant may split them differently, and so is
+    every one without text indexes: an unindexed MatchText uses Qdrant's default
+    tokenization and is NOT trusted.
+
+    ``path:`` and ``-path:`` cannot be pushed down. They match part of a component,
+    so no token-based prefilter is a superset of their matches: "path:earch" must
+    match "src/mcp_codesearch/" (mid-token), and "path:src/mcp" must match
+    "src/mcpx/" (a component prefix splitting a token).
+    """
+    tokens = [
+        token
+        for pattern in patterns
+        if pattern
+        for token in file_pattern_pushdown_tokens(pattern) or ()
+        if token.isascii()
+    ]
+    return tokens if tokens and await storage._ensure_text_indexes(collection) else []
+
+
+def _filter_by_parsed_query(
     results: list[SearchResult],
     parsed: ParsedQuery,
+    prefix: str = "",
 ) -> list[SearchResult]:
-    """Filter results based on parsed query constraints.
+    """Drop results that a constraint of the query rules out.
 
-    Applies the following filters when present in the parsed query:
-    - path_prefix (path:X) - path component matching
-    - exclude_paths (-path:X) - path substring exclusion
-    - file_pattern (file:X) - filename glob matching (case-insensitive)
-    - function_name/class_name (fn:X / class:X) - chunk name matching
-    - scope (scope:X) - chunk type filtering
+    These are the path constraints (see path_filter), ``fn:X`` and ``class:X``,
+    which match part of a chunk's name, and ``scope:X``, which selects chunk types
+    or test code.
     """
-    filtered = results
-
-    # Filter by path prefix (matches path components anywhere in the path)
-    # Examples:
-    #   path:src         → matches "src/foo.py", "src/bar/baz.py"
-    #   path:embeddings  → matches "src/mcp_codesearch/embeddings/foo.py"
-    #   path:mcp         → matches "src/mcp_codesearch/foo.py" (substring of component)
-    if parsed.path_prefix:
-        prefix = parsed.path_prefix.strip("/")
-
-        def matches_path(path: str) -> bool:
-            # Fast exit if prefix not in path at all
-            if prefix not in path:
-                return False
-
-            # Find component boundaries once (O(n) instead of O(n²))
-            component_starts = [0] + [i + 1 for i, c in enumerate(path) if c == "/"]
-
-            for start in component_starts[:-1]:  # Exclude filename
-                # Check if path from this component starts with prefix
-                if path[start:].startswith(prefix) or path[start:].startswith(prefix + "/"):
-                    return True
-                # Find component end for substring match
-                end = path.find("/", start)
-                if end == -1:
-                    end = len(path)
-                # Substring match within single component
-                if prefix in path[start:end]:
-                    return True
-            return False
-
-        filtered = [r for r in filtered if matches_path(r.path)]
-
-    # Exclude paths - use regex for large lists (O(n) vs O(n*m))
-    if parsed.exclude_paths:
-        if len(parsed.exclude_paths) <= 3:
-            # Small list: simple iteration is fast enough
-            filtered = [
-                r
-                for r in filtered
-                if not any(exclude in r.path for exclude in parsed.exclude_paths)
-            ]
-        else:
-            # Large list: use cached compiled regex for single-pass matching
-            exclude_re = parsed.get_exclude_paths_regex()
-            if exclude_re:
-                filtered = [r for r in filtered if not exclude_re.search(r.path)]
-
-    # Filter by filename pattern (file:db.py, file:*.sql)
-    # Matches the filename component only, case-insensitive.
-    # Patterns without wildcards match the filename exactly (fnmatch semantics).
-    if parsed.file_pattern:
-        pattern = parsed.file_pattern.lower()
-        filtered = [
-            r for r in filtered if fnmatch.fnmatch(r.path.rsplit("/", 1)[-1].lower(), pattern)
-        ]
+    admits = path_filter(parsed, prefix)
+    filtered = [r for r in results if admits(r.path)] if admits else results
 
     # Filter by function/class name - strict filtering, not just boosting
     if parsed.function_name:
@@ -362,43 +344,33 @@ def _filter_by_parsed_query(  # noqa: PLR0912
     return filtered
 
 
-def _file_pattern_predicate(pattern: str) -> Callable[[str], bool]:
-    """Precise file: semantics as a path predicate.
-
-    Matches the filename component against the pattern, case-insensitively
-    — the same rule _filter_by_parsed_query applies after retrieval. Used
-    inside the exact-match scan so its result limit and early termination
-    only ever count true filename matches.
-    """
-    pattern_lower = pattern.lower()
-
-    def predicate(path: str) -> bool:
-        return fnmatch.fnmatch(path.rsplit("/", 1)[-1].lower(), pattern_lower)
-
-    return predicate
-
-
 def _merge_results(
-    primary: list[SearchResult],
-    secondary: list[SearchResult],
+    exact: list[SearchResult],
+    semantic: list[SearchResult],
 ) -> list[SearchResult]:
-    """Merge results without collapsing independently searchable same-line spans."""
-    seen: set[tuple[str, int | None, int | None]] = set()
-    merged: list[SearchResult] = []
+    """Put exact matches before semantic ones, without repeating any.
 
-    for r in primary:
-        key = (r.path, r.start_line, r.start_byte)
-        if key not in seen:
-            seen.add(key)
-            merged.append(r)
+    Semantic scores are at most 1 and those of exact matches 1, 2 or 3, so adding
+    one to the latter keeps every tier apart whatever the path preferences add.
+    Within a tier, the semantic score decides.
+    """
 
-    for r in secondary:
-        key = (r.path, r.start_line, r.start_byte)
-        if key not in seen:
-            seen.add(key)
-            merged.append(r)
+    def key(r: SearchResult) -> tuple[object, ...]:
+        return (r.path, *r.span)
 
-    return merged
+    relevance = {key(r): r.score for r in semantic}
+    merged: dict[tuple[object, ...], SearchResult] = {}
+    for r in exact:
+        if key(r) not in merged:
+            r.score += 1 + relevance.get(key(r), 0.0) / 2
+            merged[key(r)] = r
+    for r in semantic:
+        merged.setdefault(key(r), r)
+    return list(merged.values())
+
+
+# A query of one word can be the name of something in the code.
+_IDENTIFIER = re.compile(r"[^\W\d]\w*")
 
 
 async def search_codebase(  # noqa: PLR0913, PLR0915
@@ -422,7 +394,9 @@ async def search_codebase(  # noqa: PLR0913, PLR0915
     The query planner optimizes search by routing different query types:
     - NAME_ONLY (fn:X): Skip embedding, use exact name lookup
     - NAME_SEMANTIC (fn:X + text): Name lookup first, then semantic
-    - SEMANTIC (natural language): Hybrid search with fallback
+    - SEMANTIC (natural language): Hybrid search, preceded by what is defined
+      under the query if that is one word, and by its literal text if hybrid
+      search knows none of its words
     - EXACT_PHRASE ("quoted"): Skip semantic, use exact match
 
     Args:
@@ -434,7 +408,8 @@ async def search_codebase(  # noqa: PLR0913, PLR0915
         mode: Search mode (file/chunk/both)
         language: Optional language filter
         limit: Max results
-        path_prefix: Only return results from paths starting with this prefix
+        path_prefix: Only return results at or below this path, which is relative to
+            the codebase and normalized (see path_filter)
         exclude_paths: Exclude results containing these path substrings
         restrict_paths: Exact set of relative paths to constrain retrieval to.
             Pushed into the storage layer as a Qdrant payload filter, so
@@ -449,315 +424,100 @@ async def search_codebase(  # noqa: PLR0913, PLR0915
 
     # Preprocess query (synonyms + structured syntax parsing)
     processed_query, parsed = preprocess_query(query)
+    parsed.exclude_paths.extend(exclude_paths or ())
+    prefix = path_prefix or ""
+    admits_path = path_filter(parsed, prefix)
 
-    # Merge explicit path params with parsed ones
-    if path_prefix:
-        parsed.path_prefix = path_prefix
-    if exclude_paths:
-        parsed.exclude_paths.extend(exclude_paths)
-
-    # Create query execution plan
     plan = _plan_query(query, parsed)
-    if dense_preparation is None and not plan.skip_embedding:
+    if dense_preparation is None:
         dense_preparation = await prepare_dense_query(query, embedder)
     if sparse_preparation is None and not plan.skip_embedding:
         sparse_preparation = global_vocab.vectorize_query(processed_query or plan.search_text)
 
-    # Adjust fetch limit based on filtering needs. Any post-retrieval filter
-    # that discards candidates must widen the pool, or fewer than `limit`
-    # results survive. scope: (test/impl/function/class/...) is applied after
-    # retrieval in _filter_by_parsed_query, so a scope-only query needs the
-    # wider pool too; without it a scope filter that rejects most chunks
-    # silently returned far fewer than `limit` matches.
-    if (
-        plan.name_filter
-        or parsed.path_prefix
-        or parsed.exclude_paths
-        or parsed.file_pattern
-        or parsed.scope
-    ):
-        fetch_limit = limit * 10  # Need more candidates for filtering
-    else:
-        fetch_limit = limit * 2
+    # Any constraint applied after retrieval discards candidates, so it needs a
+    # wider pool, or fewer than `limit` results survive.
+    fetch_limit = limit * (10 if plan.name_filter or admits_path or parsed.scope else 2)
 
-    # Retrieval-layer pushdown for file: patterns. The extracted tokens are a
-    # guaranteed superset prefilter (see file_pattern_pushdown_tokens): every
-    # true match contains them as whole path tokens, so constraining retrieval
-    # by them cannot drop a match, while the fnmatch post-filter below keeps
-    # the precise glob semantics. Gated on _ensure_text_indexes: an unindexed
-    # MatchText uses Qdrant's default tokenization and is NOT trusted.
-    #
-    # path: and -path: are deliberately NOT pushed down. Their semantics
-    # include substring-within-a-component matching, so no token-based
-    # prefilter is a superset of their matches: "path:earch" must match
-    # "src/mcp_codesearch/" (mid-token), and "path:src/mcp" must match
-    # "src/mcpx/" (a component prefix splitting a token) — a MatchText
-    # prefilter would drop both. They keep post-filtering over the widened
-    # candidate pool instead.
-    path_text_tokens: list[str] | None = None
-    file_predicate: Callable[[str], bool] | None = None
-    if parsed.file_pattern:
-        tokens = file_pattern_pushdown_tokens(parsed.file_pattern)
-        if tokens and await storage._ensure_text_indexes(col_name):
-            path_text_tokens = tokens
+    path_tokens = await path_pushdown_tokens(storage, col_name, prefix, parsed.file_pattern)
 
-        # Precise fnmatch constraint for the exact-match scan. The token
-        # pushdown above is only a superset prefilter, so within the
-        # constrained candidate set token-level false positives (init hits
-        # in db_pool.py while searching file:db.py) could still consume the
-        # scan's result limit or trip its early termination before the true
-        # match is reached. The predicate is applied inside the scan before
-        # any match counting, independent of whether the token pushdown ran.
-        file_predicate = _file_pattern_predicate(parsed.file_pattern)
+    # Rank exact matches by score before cutting them off, unless a filter the scan
+    # does not know could then discard them all (see exact_match_search's rank=).
+    # Path constraints are applied inside the scan, before any match is counted.
+    rank_exact = not (parsed.scope or mode == "file")
+    most_hits = 0  # of the searches in one round
 
-    # Rank exact-match results by score only when no post-retrieval filter that
-    # exact_match_search does not itself enforce will discard the top tier.
-    # _filter_by_parsed_query still applies path:/-path:/scope: after retrieval;
-    # ranking name matches to the front before that filter runs could truncate
-    # away the lower-scored matches it wants (see exact_match_search's rank=).
-    # file: is pushed into the scan via file_predicate, so it does not disable
-    # ranking — its candidates are already constrained before truncation.
-    rank_exact = not (parsed.path_prefix or parsed.exclude_paths or parsed.scope or mode == "file")
-    candidate_count = 0
+    def counted(hits: list[SearchResult]) -> list[SearchResult]:
+        nonlocal most_hits
+        most_hits = max(most_hits, len(hits))
+        return hits
 
-    async def _retrieve(path_tokens: list[str] | None) -> list[SearchResult]:
-        """Run the planned retrieval with the given path-token pushdown."""
-        nonlocal candidate_count
-        candidate_count = 0
-        results: list[SearchResult] = []
+    async def retrieve(tokens: list[str]) -> list[SearchResult]:
+        """Run the planned searches with the given path-token pushdown."""
+        shared: dict[str, Any] = {
+            "collection": col_name,
+            "mode": retrieval_mode,
+            "language": language,
+            "restrict_paths": restrict_paths,
+            "path_text_tokens": tokens or None,
+        }
 
-        if plan.query_type == QueryType.NAME_ONLY:
-            # Pure name lookup - skip embedding entirely
-            results = await storage.exact_match_search(
-                collection=col_name,
-                query=plan.name_filter or "",
-                mode=retrieval_mode,
-                language=language,
-                limit=fetch_limit,
-                restrict_paths=restrict_paths,
-                path_text_tokens=path_tokens,
-                path_predicate=file_predicate,
-                rank=rank_exact,
-            )
-
-        elif plan.query_type == QueryType.EXACT_PHRASE:
-            # Exact phrase - skip semantic search
-            results = await storage.exact_match_search(
-                collection=col_name,
-                query=plan.search_text,
-                mode=retrieval_mode,
-                language=language,
-                limit=fetch_limit,
-                restrict_paths=restrict_paths,
-                path_text_tokens=path_tokens,
-                path_predicate=file_predicate,
-                rank=rank_exact,
-            )
-
-        elif plan.query_type == QueryType.NAME_SEMANTIC:
-            # Name filter + semantic: do both and merge
-            # 1. Exact name lookup first (high priority)
-            name_results = await storage.exact_match_search(
-                collection=col_name,
-                query=plan.name_filter or "",
-                mode=retrieval_mode,
-                language=language,
-                limit=fetch_limit if mode == "file" else limit * 2,
-                restrict_paths=restrict_paths,
-                path_text_tokens=path_tokens,
-                path_predicate=file_predicate,
-                rank=rank_exact,
-            )
-
-            # 2. Semantic search for context (with graceful degradation)
-            if dense_preparation and dense_preparation.vector is not None:
-                assert sparse_preparation is not None
-
-                semantic_results = await storage.hybrid_search(
-                    collection=col_name,
-                    dense_query=dense_preparation.vector,
-                    sparse_query=sparse_preparation,
-                    mode=retrieval_mode,
-                    language=language,
-                    limit=fetch_limit,
-                    restrict_paths=restrict_paths,
-                    path_text_tokens=path_tokens,
-                )
-            else:
-                # Embedding service unavailable - fall back to sparse-only search
-                logger.warning(
-                    "Embedding service unavailable, falling back to sparse-only search: %s",
-                    dense_preparation.degraded_reason if dense_preparation else "unknown",
-                )
-                assert sparse_preparation is not None
-                semantic_results = await storage.sparse_only_search(
-                    collection=col_name,
-                    sparse_query=sparse_preparation,
-                    mode=retrieval_mode,
-                    language=language,
-                    limit=fetch_limit,
-                    restrict_paths=restrict_paths,
-                    path_text_tokens=path_tokens,
-                )
-
-            # Merge: name results first (higher priority)
-            candidate_count = max(len(name_results), len(semantic_results))
-            results = _merge_results(name_results, semantic_results)
-
-        else:  # QueryType.SEMANTIC
-            # Full semantic search with exact match fallback (with graceful degradation)
-            if dense_preparation and dense_preparation.vector is not None:
-                assert sparse_preparation is not None
-
-                results = await storage.hybrid_search(
-                    collection=col_name,
-                    dense_query=dense_preparation.vector,
-                    sparse_query=sparse_preparation,
-                    mode=retrieval_mode,
-                    language=language,
-                    limit=fetch_limit,
-                    restrict_paths=restrict_paths,
-                    path_text_tokens=path_tokens,
-                )
-            else:
-                # Embedding service unavailable - fall back to sparse-only search
-                logger.warning(
-                    "Embedding service unavailable, falling back to sparse-only search: %s",
-                    dense_preparation.degraded_reason if dense_preparation else "unknown",
-                )
-                assert sparse_preparation is not None
-                results = await storage.sparse_only_search(
-                    collection=col_name,
-                    sparse_query=sparse_preparation,
-                    mode=retrieval_mode,
-                    language=language,
-                    limit=fetch_limit,
-                    restrict_paths=restrict_paths,
-                    path_text_tokens=path_tokens,
-                )
-
-            # Fallback to exact match if semantic scores are low
-            candidate_count = len(results)
-            EXACT_MATCH_THRESHOLD = 0.3
-            if not results or (results and results[0].score < EXACT_MATCH_THRESHOLD):
-                exact_results = await storage.exact_match_search(
-                    collection=col_name,
-                    query=parsed.text or query,
-                    mode=retrieval_mode,
-                    language=language,
-                    limit=fetch_limit,
-                    restrict_paths=restrict_paths,
-                    path_text_tokens=path_tokens,
-                    path_predicate=file_predicate,
+        async def exact(limit: int, **options: Any) -> list[SearchResult]:
+            return counted(
+                await storage.exact_match_search(
+                    query=plan.name_filter or plan.search_text,
+                    limit=limit,
+                    path_predicate=admits_path,
                     rank=rank_exact,
+                    **shared,
+                    **options,
                 )
-                if exact_results:
-                    # Merge: exact matches first
-                    results = _merge_results(exact_results, results)
+            )
 
-        candidate_count = max(candidate_count, len(results))
-        return results
+        if sparse_preparation is None:  # a plan that skips the embedding
+            return await exact(fetch_limit)
 
-    active_path_tokens = path_text_tokens
+        if dense_preparation.vector is not None:
+            hits = await storage.hybrid_search(
+                dense_query=dense_preparation.vector,
+                sparse_query=sparse_preparation,
+                limit=fetch_limit,
+                **shared,
+            )
+        else:
+            logger.info("Keyword search only: %s", dense_preparation.degraded_reason)
+            hits = await storage.sparse_only_search(
+                sparse_query=sparse_preparation, limit=fetch_limit, **shared
+            )
+        # Path preferences and the tiers of exact matches are relative to a best of 1.
+        semantic = _normalize_scores(counted(hits))
+
+        if plan.name_filter:
+            matches = await exact(fetch_limit if mode == "file" else limit * 2)
+        elif not semantic or not sparse_preparation.indices:
+            # The index knows no word of the query. It can still contain its text,
+            # such as an operator, or a name that earlier releases did not index.
+            matches = await exact(fetch_limit)
+        elif _IDENTIFIER.fullmatch(plan.search_text):
+            matches = await exact(fetch_limit, names_only=True)
+        else:
+            matches = []
+        return _merge_results(matches, semantic)
+
     while True:
-        results = await _retrieve(active_path_tokens)
-        results = _apply_path_boost(results)
-        results = _filter_by_parsed_query(results, parsed)
+        most_hits = 0
+        results = _apply_path_boost(await retrieve(path_tokens))
+        results = _filter_by_parsed_query(results, parsed, prefix)
         # Retry token pushdown without the heuristic if post-filtering finds no match.
-        if not results and active_path_tokens:
-            active_path_tokens = None
+        if not results and path_tokens:
+            path_tokens = []
             continue
         if mode != "file":
             break
         results = await storage.rollup_files(col_name, results)
-        if len(results) >= limit or candidate_count < fetch_limit:
+        if len(results) >= limit or most_hits < fetch_limit:
             break
         # A segmented file must not consume the entire distinct-file result budget.
         fetch_limit *= 2
 
     # Normalize scores to 0-1 range for consistent interpretation
-    results = _normalize_scores(results[:limit])
-
-    return results
-
-
-def format_results(  # noqa: PLR0912
-    results: list[SearchResult],
-    output_format: str = "text",
-    summary_length: int = 150,
-    content_length: int = 300,
-) -> str:
-    """
-    Format search results for display.
-
-    Args:
-        results: List of SearchResult objects
-        output_format: "text" (default), "json", or "markdown"
-        summary_length: Max chars for file summaries
-        content_length: Max chars for chunk content previews
-    """
-    if not results:
-        return "No results found." if output_format != "json" else "[]"
-
-    if output_format == "json":
-        return json.dumps(
-            [
-                {
-                    "path": r.path,
-                    "score": round(r.score, 4),
-                    "type": r.point_type,
-                    "language": r.language,
-                    "summary": r.summary,
-                    "line_count": r.line_count,
-                    "chunk_type": r.chunk_type,
-                    "name": r.name,
-                    "start_line": r.start_line,
-                    "end_line": r.end_line,
-                    "start_byte": r.start_byte,
-                    "end_byte": r.end_byte,
-                    "content": r.content,
-                    "degraded": r.degraded,
-                }
-                for r in results
-            ],
-            indent=2,
-        )
-
-    if output_format == "markdown":
-        lines = []
-        for i, r in enumerate(results, 1):
-            if r.point_type == "file":
-                lines.append(f"### {i}. `{r.path}` [{r.language}]")
-                if r.summary:
-                    lines.append(f"> {r.summary[:summary_length]}...")
-                lines.append(f"*{r.line_count} lines, score: {r.score:.3f}*")
-            else:
-                name = r.name or "unnamed"
-                lines.append(f"### {i}. `{r.path}:{r.start_line}-{r.end_line}` [{r.language}]")
-                lines.append(f"**{r.chunk_type}**: `{name}`")
-                if r.content:
-                    preview = r.content[:content_length].replace("\n", "\n> ")
-                    lines.append(f"```{r.language}\n{preview}\n```")
-                lines.append(f"*score: {r.score:.3f}*")
-            lines.append("")
-        return "\n".join(lines)
-
-    # Default: text format
-    lines = []
-    for i, r in enumerate(results, 1):
-        if r.point_type == "file":
-            lines.append(f"{i}. [{r.language}] {r.path}")
-            if r.summary:
-                lines.append(f"   {r.summary[:summary_length]}...")
-            lines.append(f"   ({r.line_count} lines, score: {r.score:.3f})")
-        else:
-            name = r.name or "unnamed"
-            lines.append(f"{i}. [{r.language}] {r.path}:{r.start_line}-{r.end_line}")
-            lines.append(f"   {r.chunk_type}: {name}")
-            if r.content:
-                preview = r.content[:content_length].replace("\n", " ")
-                lines.append(f"   {preview}...")
-            lines.append(f"   (score: {r.score:.3f})")
-        lines.append("")
-
-    return "\n".join(lines)
+    return _normalize_scores(results[:limit])

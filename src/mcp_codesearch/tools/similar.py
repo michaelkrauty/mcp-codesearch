@@ -1,46 +1,17 @@
-"""Similarity and reference search operations.
-
-Tools:
-- find_similar: Find code similar to a provided snippet
-- find_references: Find all usages of a symbol
-
-Thin MCP wrappers over :mod:`mcp_codesearch.ops.similar`; output text is unchanged.
-"""
+"""MCP adapters for similarity and reference search."""
 
 from __future__ import annotations
 
-import logging
-from typing import Literal
+from vector_core.mcp import wrap_mcp_error_envelope
 
-from mcp_codesearch.app import mcp
-from mcp_codesearch.helpers import auto_index, brief_index_message
+from mcp_codesearch.app import READ_ONLY, mcp
 from mcp_codesearch.ops import similar as ops
-from mcp_codesearch.ops._common import Deps
-from mcp_codesearch.ops.models import OpError
-from mcp_codesearch.search.query import format_results
-from mcp_codesearch.singletons import (
-    get_embedder,
-    get_global_vocab,
-    get_indexing_service,
-    get_storage,
-)
 from mcp_codesearch.tools._errors import tool_error_handler
-
-logger = logging.getLogger(__name__)
-
-
-def _deps() -> Deps:
-    """Providers resolved from this module's globals at call time (patchable)."""
-    return Deps(
-        get_storage=get_storage,
-        get_embedder=get_embedder,
-        get_global_vocab=get_global_vocab,
-        get_indexing_service=get_indexing_service,
-        auto_index=auto_index,
-    )
+from mcp_codesearch.tools._format import OutputFormat, render_result
 
 
-@mcp.tool()
+@mcp.tool(structured_output=False, annotations=READ_ONLY)
+@wrap_mcp_error_envelope
 @tool_error_handler
 async def find_similar(
     code: str,
@@ -48,49 +19,35 @@ async def find_similar(
     limit: int = 10,
     language: str | None = None,
     exclude_self: bool = True,
-    output_format: Literal["text", "json", "markdown"] = "text",
+    output_format: OutputFormat = "text",
 ) -> str:
     """Find code like a snippet, excluding exact matches unless exclude_self is false."""
-    try:
-        result = await ops.run_find_similar(
-            code,
-            path,
-            limit=limit,
-            language=language,
-            exclude_self=exclude_self,
-            deps=_deps(),
-        )
-    except OpError as e:
-        return e.for_mcp()
-    if result.fallback_warning:
-        logger.warning("find_similar: %s", result.fallback_warning)
-    return brief_index_message(result.index) + format_results(
-        result.results, output_format=output_format
+    result = await ops.run_find_similar(
+        code, path, limit=limit, language=language, exclude_self=exclude_self
     )
+    return render_result(path, result, output_format)
 
 
-@mcp.tool()
+@mcp.tool(structured_output=False, annotations=READ_ONLY)
+@wrap_mcp_error_envelope
 @tool_error_handler
 async def find_references(
     symbol: str,
     path: str = ".",
     limit: int = 20,
     include_definition: bool = False,
-    output_format: Literal["text", "json", "markdown"] = "text",
+    output_format: OutputFormat = "text",
 ) -> str:
     """Find indexed uses of a symbol, optionally including its definition."""
-    try:
-        result = await ops.run_find_references(
-            symbol, path, limit=limit, include_definition=include_definition, deps=_deps()
-        )
-    except OpError as e:
-        return e.for_mcp()
-    index_msg = brief_index_message(result.index)
-    if not result.results:
-        return (
-            index_msg + f"No references found for '{result.symbol}'.\n\n"
-            "Tip: Check the symbol name spelling, or try searching with "
-            "code_search for semantic matches."
-        )
-    header = f"Found {len(result.results)} reference(s) to '{result.symbol}':\n\n"
-    return index_msg + header + format_results(result.results, output_format=output_format)
+    result = await ops.run_find_references(
+        symbol, path, limit=limit, include_definition=include_definition
+    )
+    return render_result(
+        path,
+        result,
+        output_format,
+        heading=f"Found {len(result.results)} reference(s) to {result.symbol!r}:",
+        empty=f"No references found for {result.symbol!r}. Check the spelling, or use "
+        "code_search for semantic matches.",
+        symbol=result.symbol,
+    )

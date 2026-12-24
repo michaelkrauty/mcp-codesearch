@@ -7,7 +7,8 @@ import logging
 import sys
 from typing import TYPE_CHECKING, Any
 
-from vector_core import sync_cleanup_wrapper, verify_tools_registered
+from vector_core import sync_cleanup_wrapper
+from vector_core.mcp import strip_tool_schema_titles, verify_tools_registered
 
 if TYPE_CHECKING:
     from vector_core import AsyncSingleton
@@ -23,13 +24,6 @@ logger = logging.getLogger(__name__)
 # Import tool modules to register tools with mcp instance
 from mcp_codesearch import tools  # noqa: E402, F401
 from mcp_codesearch.app import mcp  # noqa: E402
-
-# Re-export helper functions for backward compatibility
-from mcp_codesearch.helpers import (  # noqa: E402, F401
-    auto_index,
-    format_index_message,
-    validate_git_since,
-)
 
 # Import singletons module for cleanup access and backward-compatible re-exports
 from mcp_codesearch.singletons import (  # noqa: E402, F401
@@ -65,6 +59,9 @@ from mcp_codesearch.tools.similar import (  # noqa: E402, F401
     find_references,
     find_similar,
 )
+
+# The titles only repeat the names of parameters, in the context of every client.
+strip_tool_schema_titles(mcp)
 
 # ============= Cleanup =============
 

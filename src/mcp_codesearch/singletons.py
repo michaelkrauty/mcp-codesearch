@@ -1,25 +1,24 @@
-"""Singleton instances for mcp-codesearch services.
+"""Process-wide instances of the backend services, created on first use.
 
-Provides async-safe singleton patterns for:
-- QdrantStorage
-- EmbeddingClient
-- GlobalVocabulary
-- IndexingService
-- SearchService
+The services and their clients are imported where they are created, so a command
+that needs no backend does not load one.
 """
 
 from __future__ import annotations
 
 import logging
+from typing import TYPE_CHECKING
 
-from vector_core import AsyncSingleton, EmbeddingClient, GlobalVocabulary
+from vector_core import AsyncSingleton
 
-from mcp_codesearch.services import IndexingService, SearchService
-from mcp_codesearch.settings import settings
-from mcp_codesearch.storage.qdrant import QdrantStorage
+if TYPE_CHECKING:
+    from vector_core import EmbeddingClient, GlobalVocabulary
 
-# Global singletons using AsyncSingleton pattern from vector-core
-# Provides thread-safe initialization with retry support and proper cleanup
+    from mcp_codesearch.services import IndexingService, SearchService
+    from mcp_codesearch.storage.qdrant import QdrantStorage
+
+logger = logging.getLogger(__name__)
+
 _storage: AsyncSingleton[QdrantStorage] = AsyncSingleton("storage")
 _embedder: AsyncSingleton[EmbeddingClient] = AsyncSingleton("embedder")
 _global_vocab: AsyncSingleton[GlobalVocabulary] = AsyncSingleton("global_vocab")
@@ -28,9 +27,11 @@ _search_service: AsyncSingleton[SearchService] = AsyncSingleton("search_service"
 
 
 async def get_storage() -> QdrantStorage:
-    """Get or create QdrantStorage instance (async-safe via AsyncSingleton)."""
+    """Get or create the Qdrant storage for the configured embedding identity."""
 
     async def create() -> QdrantStorage:
+        from mcp_codesearch.storage.qdrant import QdrantStorage  # noqa: PLC0415
+
         embedder = await get_embedder()
         # Explicit dimensions identify an existing generation without inference.
         # Dense requests still validate their returned width in EmbeddingClient;
@@ -46,51 +47,63 @@ async def get_storage() -> QdrantStorage:
 
 
 async def get_embedder() -> EmbeddingClient:
-    """Get or create EmbeddingClient instance (async-safe via AsyncSingleton)."""
-    return await _embedder.get(lambda: EmbeddingClient.from_settings(settings))
+    """Get or create the embedding client."""
+
+    async def create() -> EmbeddingClient:
+        from vector_core import EmbeddingClient  # noqa: PLC0415
+
+        from mcp_codesearch.settings import settings  # noqa: PLC0415
+
+        return EmbeddingClient.from_settings(settings)
+
+    return await _embedder.get(create)
 
 
 async def get_global_vocab() -> GlobalVocabulary:
-    """Get the global vocabulary instance (async-safe via AsyncSingleton).
+    """Get or create the keyword vocabulary, which belongs to code search alone."""
 
-    Uses isolated vocabulary database for codesearch (separate from notes/docs).
-    """
+    async def create() -> GlobalVocabulary:
+        from vector_core import GlobalVocabulary  # noqa: PLC0415
 
-    async def _create_vocab() -> GlobalVocabulary:
+        from mcp_codesearch.settings import settings  # noqa: PLC0415
+
         storage = await get_storage()
-        codesearch_vocab_db = (
-            settings.cache_dir / f"codesearch_vocabulary_{storage.identity.fingerprint}.db"
+        return GlobalVocabulary(
+            db_path=settings.cache_dir / f"codesearch_vocabulary_{storage.identity.fingerprint}.db",
+            # The durable index journal clears only after vocabulary and Qdrant
+            # agree, so a reported SQLite commit must survive the same power loss.
+            synchronous="FULL",
+            bm25_b=settings.bm25_b,
         )
-        # The durable index journal clears only after vocabulary and Qdrant
-        # agree, so a reported SQLite commit must survive the same power loss.
-        return GlobalVocabulary(db_path=codesearch_vocab_db, synchronous="FULL")
 
-    return await _global_vocab.get(_create_vocab)
+    return await _global_vocab.get(create)
 
 
 async def get_indexing_service() -> IndexingService:
-    """Get or create IndexingService instance."""
+    """Get or create the indexing service."""
 
-    async def _create_service() -> IndexingService:
-        storage = await get_storage()
-        embedder = await get_embedder()
-        vocab = await get_global_vocab()
-        return IndexingService(storage, embedder, vocab)
+    async def create() -> IndexingService:
+        from mcp_codesearch.services import IndexingService  # noqa: PLC0415
 
-    return await _indexing_service.get(_create_service)
+        return IndexingService(await get_storage(), await get_embedder(), await get_global_vocab())
+
+    return await _indexing_service.get(create)
 
 
 async def get_search_service() -> SearchService:
-    """Get or create SearchService instance."""
+    """Get or create the search service."""
 
-    async def _create_service() -> SearchService:
-        storage = await get_storage()
-        embedder = await get_embedder()
-        vocab = await get_global_vocab()
-        indexing = await get_indexing_service()
-        return SearchService(storage, embedder, vocab, indexing_service=indexing)
+    async def create() -> SearchService:
+        from mcp_codesearch.services import SearchService  # noqa: PLC0415
 
-    return await _search_service.get(_create_service)
+        return SearchService(
+            await get_storage(),
+            await get_embedder(),
+            await get_global_vocab(),
+            indexing_service=await get_indexing_service(),
+        )
+
+    return await _search_service.get(create)
 
 
 async def _safe_embedder_close(embedder: EmbeddingClient) -> None:
@@ -101,8 +114,6 @@ async def _safe_embedder_close(embedder: EmbeddingClient) -> None:
     the close will fail with "Event loop is closed". This is harmless - the
     client will be garbage collected anyway.
     """
-    _logger = logging.getLogger(__name__)
-
     try:
         if hasattr(embedder, "close"):
             await embedder.close()
@@ -111,7 +122,7 @@ async def _safe_embedder_close(embedder: EmbeddingClient) -> None:
         error_str = str(e).lower()
         expected_patterns = ["event loop", "closing transport", "reset", "closed"]
         if not any(p in error_str for p in expected_patterns):
-            _logger.warning(f"Embedder close error: {type(e).__name__}: {e}")
+            logger.warning(f"Embedder close error: {type(e).__name__}: {e}")
 
 
 async def cleanup_resources() -> None:

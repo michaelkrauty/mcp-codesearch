@@ -1,4 +1,4 @@
-"""Plain-text reports shared by the CLI and the MCP tools.
+"""Output shared by the CLI and the MCP tools: JSON fields and plain-text reports.
 
 Hints that name a follow-up action are parameters, so each frontend can point at
 its own syntax (a CLI command or an MCP tool call).
@@ -6,17 +6,69 @@ its own syntax (a CLI command or an MCP tool call).
 
 from __future__ import annotations
 
+import re
 from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
     from mcp_codesearch.ops.models import (
         CleanupOrphansResult,
-        CollectionsListResult,
+        CollectionEntry,
+        MultiSearchOpResult,
         PreviewOpResult,
     )
     from mcp_codesearch.services.indexing_service import VocabularyRepairStats
+    from mcp_codesearch.storage.qdrant import SearchResult
 
 _SKIPPED_NOTE = "(path undeterminable or inaccessible; not deleted)."
+
+
+def hit_fields(result: SearchResult, **extra: Any) -> dict[str, Any]:
+    """The JSON object of a hit; fields of the other type of hit are null."""
+    return {
+        "path": result.path,
+        "score": round(result.score, 4),
+        "type": result.point_type,
+        "language": result.language,
+        "chunk_type": result.chunk_type,
+        "name": result.name,
+        "start_line": result.start_line,
+        "end_line": result.end_line,
+        "start_byte": result.start_byte,
+        "end_byte": result.end_byte,
+        "line_count": result.line_count,
+        "summary": result.summary,
+        "content": result.content,
+        "degraded": result.degraded,
+        **extra,
+    }
+
+
+def multiple_hits(
+    found: MultiSearchOpResult,
+) -> list[tuple[str, SearchResult, dict[str, Any]]]:
+    """The hits in several codebases in order: the root, the hit, and further JSON fields.
+
+    Paths are relative to the root, which is not the ``source`` that a caller named if
+    that is only a part of the codebase.
+    """
+    if not found.global_ranking:
+        hits = [(s, r) for s in found.sections for r in s.results]
+        return [(s.path, r, {"source": s.source, "root": s.path}) for s, r in hits]
+    return [
+        (
+            h.root,
+            h.result,
+            {"source": h.source, "root": h.root, "rank": h.rank, "rrf_score": h.rrf_score},
+        )
+        for h in found.hits
+    ]
+
+
+def code_fence(code: str, language: str) -> str:
+    """Fence code for Markdown, with more backticks than any run of them in the code."""
+    longest = max((len(run) for run in re.findall("`+", code)), default=0)
+    fence = "`" * max(3, longest + 1)
+    return f"{fence}{language}\n{code}\n{fence}"
 
 
 def format_status(status: dict[str, Any], not_indexed_hint: str) -> str:
@@ -74,9 +126,6 @@ def format_vocab_report(stats: VocabularyRepairStats, repair: bool) -> str:
             f"  Interrupted operations recovered: {stats.intents_recovered}",
             f"  Aggregate frequencies rebuilt: {rebuilt}",
         ]
-    if stats.failures:
-        lines.append(f"  Failures: {len(stats.failures)}")
-        lines.extend(f"    {failure}" for failure in stats.failures)
     return "\n".join(lines)
 
 
@@ -100,19 +149,22 @@ def format_preview(result: PreviewOpResult, show_files: bool, limit: int) -> str
     return "\n".join(lines)
 
 
-def format_collections(result: CollectionsListResult, cleanup_hint: str) -> str:
-    if not result.collections and not result.retained:
+def format_collections(entries: list[CollectionEntry], cleanup_hint: str) -> str:
+    if not entries:
         return "No codebases indexed yet."
-    lines = ["Indexed codebases (current embedding identity):"]
-    counts = {"valid": 0, "missing": 0, "orphan": 0}
-    for entry in result.collections:
+    counts = {"valid": 0, "missing": 0, "orphan": 0, "retained": 0}
+    current, retained = [], []
+    for entry in entries:
         counts[entry.state] += 1
-        if entry.state == "orphan":
-            lines.append(f"  {entry.name}: [ORPHAN - unknown path]")
+        if entry.state == "retained":
+            retained.append(f"  {entry.name}: {entry.path or 'unknown'}")
+        elif entry.state == "orphan":
+            current.append(f"  {entry.name}: [ORPHAN - unknown path]")
         elif entry.state == "missing":
-            lines.append(f"  {entry.name}: {entry.path} [MISSING - path deleted]")
+            current.append(f"  {entry.name}: {entry.path} [MISSING - path deleted]")
         else:
-            lines.append(f"  {entry.name}: {entry.path}")
+            current.append(f"  {entry.name}: {entry.path}")
+    lines = ["Indexed codebases (current embedding identity):", *current]
     if counts["orphan"] or counts["missing"]:
         lines += [
             "",
@@ -120,9 +172,9 @@ def format_collections(result: CollectionsListResult, cleanup_hint: str) -> str:
             f"{counts['orphan']} orphaned",
             f"Tip: Run {cleanup_hint} to preview orphan cleanup.",
         ]
-    if result.retained:
-        lines.append("\nRetained embedding generations (excluded from repair and cleanup):")
-        lines.extend(f"  {e.name}: {e.path or 'unknown'}" for e in result.retained)
+    if retained:
+        lines += ["", "Retained embedding generations (excluded from repair and cleanup):"]
+        lines += retained
     return "\n".join(lines)
 
 
@@ -138,16 +190,13 @@ def format_cleanup(result: CleanupOrphansResult, apply_hint: str = "") -> str:
         if apply_hint:
             lines.append(apply_hint)
         return "\n".join(lines)
-    if not result.deleted and not result.failed:
+    if not result.deleted:
         msg = f"No orphaned collections found. {len(result.valid)} collection(s) have valid paths."
         if result.skipped:
             msg += f" {len(result.skipped)} collection(s) skipped {_SKIPPED_NOTE}"
         return msg
     lines = [f"Cleaned up {len(result.deleted)} orphaned collection(s):"]
     lines.extend(f"  \u2713 {name}" for name in result.deleted)
-    if result.failed:
-        lines.append(f"\nFailed to delete {len(result.failed)} collection(s):")
-        lines.extend(f"  \u2717 {msg}" for msg in result.failed)
     lines.append(f"\nRemaining valid collections: {len(result.valid)}")
     if result.skipped:
         lines.append(f"Skipped {len(result.skipped)} collection(s) {_SKIPPED_NOTE}")
@@ -172,18 +221,12 @@ def format_retire(result: dict[str, Any], fingerprint: str, dry_run: bool, apply
                 apply_hint,
             ]
         )
-    lines = [
-        f"Retired embedding generation {fingerprint}"
-        if result["complete"]
-        else f"Generation {fingerprint} is in use; nothing deleted",
-        "Deleted collections:",
-        *(f"  {name}" for name in result["deleted_collections"] or ["none"]),
-    ]
-    if result["skipped_collections"]:
-        lines.append("Busy collections (in use):")
-        lines.extend(f"  {name}" for name in result["skipped_collections"])
-    if result["complete"]:
-        lines += ["Also removed:", *details]
-    else:
-        lines.append("Collections, vocabulary, and journal were left unchanged. Run again later.")
-    return "\n".join(lines)
+    return "\n".join(
+        [
+            f"Retired embedding generation {fingerprint}",
+            "Deleted collections:",
+            *(f"  {name}" for name in result["deleted_collections"] or ["none"]),
+            "Also removed:",
+            *details,
+        ]
+    )

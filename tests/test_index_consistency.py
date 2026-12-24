@@ -9,6 +9,7 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
+from qdrant_client.models import Record
 from qdrant_client.models import SparseVector as QdrantSparseVector
 from vector_core import GlobalVocabulary
 
@@ -27,6 +28,7 @@ def _service(tmp_path: Path) -> tuple[IndexingService, IndexIntentStore]:
     storage = MagicMock()
     storage.identity = configured_identity()
     storage.collection_name.side_effect = collection_name
+    storage.sample_documents = AsyncMock(return_value=[])
     embedder = MagicMock()
     vocab = MagicMock()
     vocab.get_tokens_by_indices.side_effect = lambda indices: {
@@ -47,18 +49,46 @@ def _install_noop_lock(monkeypatch, calls: list[tuple[str, bool]] | None = None)
     monkeypatch.setattr(indexing_module, "async_file_lock", noop_lock)
 
 
-def test_sparse_recovery_reads_real_qdrant_vectors_and_rejects_missing() -> None:
-    point = SimpleNamespace(
-        id="point",
-        vector={"sparse": QdrantSparseVector(indices=[1, 7], values=[1.0, 2.0])},
-    )
-    assert QdrantStorage._sparse_indices(point, "collection") == [1, 7]
+def _record(point_id: int, vector: dict | None, **payload: object) -> Record:
+    return Record(id=point_id, vector=vector, payload=payload)
 
-    with pytest.raises(RuntimeError, match="no named sparse vector"):
-        QdrantStorage._sparse_indices(
-            SimpleNamespace(id="missing", vector={}),
-            "collection",
-        )
+
+def _storage_with_pages(*pages: list[Record]) -> tuple[QdrantStorage, AsyncMock]:
+    """Storage whose collection scrolls through these pages."""
+    storage = QdrantStorage()
+    client = AsyncMock()
+    offsets = [*range(1, len(pages)), None]
+    client.scroll.side_effect = list(zip(pages, offsets, strict=True))
+    storage._core._get_client = AsyncMock(return_value=client)  # type: ignore[method-assign]
+    return storage, client
+
+
+async def test_sparse_recovery_reads_real_qdrant_vectors_and_rejects_missing() -> None:
+    sparse = {"sparse": QdrantSparseVector(indices=[1, 7], values=[1.0, 2.0])}
+    storage, client = _storage_with_pages(
+        [_record(1, sparse, type="file")],
+        [_record(2, sparse, type="chunk"), _record(3, sparse, type="chunk")],
+    )
+    batches = [batch async for batch in storage.iter_stored_sparse_indices("c", batch_size=2)]
+    assert batches == [[[1, 7], [1, 7]], [[1, 7]]]
+    assert client.scroll.await_count == 2
+    assert client.scroll.await_args.kwargs["offset"] == 1
+
+    storage, _client = _storage_with_pages([_record(9, {}, type="chunk")])
+    with pytest.raises(RuntimeError, match="Point 9 in c has no named sparse vector"):
+        _ = [batch async for batch in storage.iter_stored_sparse_indices("c")]
+
+
+async def test_sparse_indices_by_path_cover_paths_without_points() -> None:
+    sparse = {"sparse": QdrantSparseVector(indices=[3], values=[1.0])}
+    storage, client = _storage_with_pages([_record(1, sparse, path="a.py")])
+    assert await storage.get_stored_sparse_indices_by_paths("c", ["a.py", "new.py"]) == {
+        "a.py": [[3]],
+        "new.py": [],
+    }
+    assert client.scroll.await_args.kwargs["with_vectors"] == ["sparse"]
+    assert await storage.get_stored_sparse_indices_by_paths("c", []) == {}
+    assert client.scroll.await_count == 1
 
 
 def test_common_loopback_qdrant_aliases_share_consistency_identity() -> None:
@@ -275,6 +305,7 @@ async def test_full_repair_rebuilds_live_stale_and_aggregate_state(tmp_path, mon
     storage.count_index_documents = AsyncMock(return_value=2)
     storage.delete_collection = AsyncMock()
     storage.delete_by_paths_batch = AsyncMock()
+    storage.sample_documents = AsyncMock(return_value=[("", [token_to_index["right"]])])
 
     async def stored_indices(collection, batch_size=1000):
         _ = collection, batch_size

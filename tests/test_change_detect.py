@@ -1,13 +1,15 @@
 """Tests for change detection in mcp-codesearch."""
 
+import errno
 import json
+import os
 from pathlib import Path
+from unittest.mock import patch
 
-from mcp_codesearch.indexer.change_detect import (
-    ChangeSet,
-    detect_changes,
-    detect_changes_fast,
-)
+import pytest
+from vector_core.utils.hashing import hash_content
+
+from mcp_codesearch.indexer.change_detect import ChangeSet, detect_changes_fast
 from mcp_codesearch.indexer.discovery import FileInfo, discover_files
 
 
@@ -59,13 +61,20 @@ class TestChangeSet:
 
 
 class TestDetectChanges:
-    """Tests for detect_changes function."""
+    """Tests against an index that records only hashes, as early releases made."""
+
+    @staticmethod
+    def _detect(root, indexed_files):
+        legacy = {"mtime": 0.0, "size_bytes": 0}
+        return detect_changes_fast(
+            root, {path: {"file_hash": digest, **legacy} for path, digest in indexed_files.items()}
+        )
 
     def test_detect_new_files(self, tmp_path):
         """Detects new files not in index."""
         (tmp_path / "new_file.py").write_text("print('hello')")
 
-        changes = detect_changes(tmp_path, indexed_files={})
+        changes = self._detect(tmp_path, indexed_files={})
 
         assert len(changes.added) == 1
         assert changes.added[0].rel_path == "new_file.py"
@@ -77,7 +86,7 @@ class TestDetectChanges:
         # No files on disk, but one in index
         indexed = {"deleted_file.py": "somehash"}
 
-        changes = detect_changes(tmp_path, indexed_files=indexed)
+        changes = self._detect(tmp_path, indexed_files=indexed)
 
         assert len(changes.added) == 0
         assert len(changes.modified) == 0
@@ -91,7 +100,7 @@ class TestDetectChanges:
 
         indexed = {"changed.py": "different_hash"}
 
-        changes = detect_changes(tmp_path, indexed_files=indexed)
+        changes = self._detect(tmp_path, indexed_files=indexed)
 
         assert len(changes.added) == 0
         assert len(changes.modified) == 1
@@ -104,10 +113,9 @@ class TestDetectChanges:
         file_path.write_text(content)
 
         # Need to get the actual hash
-        from vector_core.utils.hashing import hash_content
         indexed = {"same.py": hash_content(content)}
 
-        changes = detect_changes(tmp_path, indexed_files=indexed)
+        changes = self._detect(tmp_path, indexed_files=indexed)
 
         # With mtime=0 in indexed (legacy), it will check hash
         # The hash matches, so no changes
@@ -204,8 +212,6 @@ class TestDetectChangesFast:
         file_path = tmp_path / "touched.py"
         file_path.write_text(content)
 
-        from vector_core.utils.hashing import hash_content
-
         indexed = {
             "touched.py": {
                 "file_hash": hash_content(content),
@@ -294,8 +300,6 @@ class TestDetectChangesFast:
         - sizes match
         This triggers line 94's elif branch.
         """
-        from unittest.mock import patch
-
         file_path = tmp_path / "legacy.py"
         file_path.write_text("content")
 
@@ -309,7 +313,7 @@ class TestDetectChangesFast:
 
         # Mock scan_file_metadata to return mtime=0 for our file
         # This triggers line 94: mtime matches (both 0), size matches, indexed_mtime==0
-        def mock_scan(codebase_path):
+        def mock_scan(codebase_path, on_error):
             yield ("legacy.py", 0.0, len("content"))  # mtime=0, size matches
 
         with patch(
@@ -321,6 +325,82 @@ class TestDetectChangesFast:
         # Line 94: mtime=0 in both -> triggers hash check -> modified due to hash diff
         assert len(changes.modified) == 1
         assert changes.modified[0].rel_path == "legacy.py"
+
+
+class TestUnreadable:
+    """A file is deleted if it is gone, not if nothing can be read for the moment."""
+
+    FILES = ("a.py", "src/b.py", "src/deep/c.py", "src2/d.py")
+
+    @pytest.fixture
+    def indexed(self, tmp_path):
+        for name in self.FILES:
+            (tmp_path / name).parent.mkdir(parents=True, exist_ok=True)
+            (tmp_path / name).write_text("x = 1\n")
+        # One more file in each directory that really was deleted
+        names = [*self.FILES, "gone.py", "src/gone.py", "src2/gone.py"]
+        return {name: {"file_hash": "old", "mtime": 1.0, "size_bytes": 6} for name in names}
+
+    @staticmethod
+    def _fail(monkeypatch, function, path, error):
+        real = getattr(os, function)
+
+        def failing(target, *args, **kwargs):
+            if str(target) == str(path):
+                raise OSError(error, os.strerror(error), str(target))
+            return real(target, *args, **kwargs)
+
+        monkeypatch.setattr(os, function, failing)
+
+    @pytest.mark.parametrize("error", [errno.EIO, errno.EACCES, errno.ESTALE])
+    @pytest.mark.parametrize(
+        ("directory", "deleted"),
+        [
+            ("", []),
+            ("src", ["gone.py", "src2/gone.py"]),
+            ("src/deep", ["gone.py", "src/gone.py", "src2/gone.py"]),
+        ],
+    )
+    def test_files_below_an_unreadable_directory_are_kept(
+        self, directory, deleted, error, indexed, tmp_path, monkeypatch, caplog
+    ):
+        self._fail(monkeypatch, "scandir", tmp_path / directory, error)
+        changes = detect_changes_fast(tmp_path, indexed)
+        assert sorted(changes.deleted) == deleted
+        kept = len(indexed) - len(deleted) - len(changes.modified)
+        (warning,) = [r.getMessage() for r in caplog.records if r.levelname == "WARNING"]
+        assert f"Keeping {kept} indexed files" in warning
+        assert warning.endswith(f": {directory}/" if directory else ": everything")
+
+    @pytest.mark.parametrize("error", [errno.ENOENT, errno.ENOTDIR])
+    def test_directory_deleted_during_the_walk_is_gone(
+        self, error, indexed, tmp_path, monkeypatch, caplog
+    ):
+        self._fail(monkeypatch, "scandir", tmp_path / "src", error)
+        deleted = detect_changes_fast(tmp_path, indexed).deleted
+        assert {"src/b.py", "src/deep/c.py", "src/gone.py"} <= set(deleted)
+        assert "Keeping" not in caplog.text
+
+    @pytest.mark.parametrize(
+        ("error", "gone"), [(errno.EIO, False), (errno.EACCES, False), (errno.ENOENT, True)]
+    )
+    def test_file_that_cannot_be_read_is_kept_as_it_was(
+        self, error, gone, indexed, tmp_path, monkeypatch, caplog
+    ):
+        self._fail(monkeypatch, "open", tmp_path / "src" / "b.py", error)
+        changes = detect_changes_fast(tmp_path, indexed)
+        assert ("src/b.py" in changes.deleted) is gone
+        assert ("Keeping 1 indexed files" in caplog.text) is not gone
+        assert "src/b.py" not in {info.rel_path for info in changes.modified}
+        assert len(changes.modified) == 3
+
+    def test_file_that_can_be_read_again_is_updated(self, indexed, tmp_path, monkeypatch):
+        with monkeypatch.context() as outage:
+            self._fail(outage, "scandir", tmp_path, errno.EIO)
+            assert not detect_changes_fast(tmp_path, indexed).has_changes
+        changes = detect_changes_fast(tmp_path, indexed)
+        assert {info.rel_path for info in changes.modified} == set(self.FILES)
+        assert sorted(changes.deleted) == ["gone.py", "src/gone.py", "src2/gone.py"]
 
 
 _NB_WITH_CODE = json.dumps(

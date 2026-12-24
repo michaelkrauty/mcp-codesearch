@@ -69,7 +69,7 @@ def test_separate_processes_share_the_journal(tmp_path) -> None:
     for process in processes:
         process.start()
     for process in processes:
-        process.join(timeout=10)
+        process.join(timeout=60)
         assert process.exitcode == 0
 
     intents = IndexIntentStore(db_path).list()

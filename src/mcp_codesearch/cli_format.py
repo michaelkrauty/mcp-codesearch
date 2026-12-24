@@ -5,14 +5,21 @@ Results go to stdout; status notes go to stderr so stdout stays parseable.
 
 from __future__ import annotations
 
-import json
-import math
 import os
 import sys
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from dataclasses import asdict, dataclass, field, is_dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, TextIO
+
+from vector_core.cli_utils import (
+    emit_json,
+    make_list_envelope,
+    sanitize_terminal_text,
+    warn_truncated,
+)
+
+from mcp_codesearch.ops.reports import code_fence, hit_fields
 
 if TYPE_CHECKING:
     from mcp_codesearch.storage.qdrant import SearchResult
@@ -42,23 +49,7 @@ class Hit:
         return self.file if rel == ".." or rel.startswith(".." + os.sep) else rel
 
     def to_json(self) -> dict[str, Any]:
-        r = self.result
-        return {
-            "path": r.path,
-            "file": self.file,
-            "score": round(r.score, 4),
-            "type": r.point_type,
-            "language": r.language,
-            "chunk_type": r.chunk_type,
-            "name": r.name,
-            "start_line": r.start_line,
-            "end_line": r.end_line,
-            "line_count": r.line_count,
-            "summary": r.summary,
-            "content": r.content,
-            "degraded": r.degraded,
-            **self.extra,
-        }
+        return hit_fields(self.result, file=self.file, **self.extra)
 
 
 def use_color(no_color_flag: bool, stream: TextIO) -> bool:
@@ -66,28 +57,8 @@ def use_color(no_color_flag: bool, stream: TextIO) -> bool:
     return not no_color_flag and not os.environ.get("NO_COLOR") and stream.isatty()
 
 
-def clean_text(text: str) -> str:
-    """Replace lone surrogates (undecodable file names) so writing never fails."""
-    try:
-        text.encode("utf-8")
-    except UnicodeEncodeError:
-        return "".join("\ufffd" if "\ud800" <= ch <= "\udfff" else ch for ch in text)
-    return text
-
-
-def _finite(value: Any) -> Any:
-    """Copy of a JSON-bound value with NaN and infinities replaced by ``None``."""
-    if isinstance(value, float):
-        return value if math.isfinite(value) else None
-    if isinstance(value, dict):
-        return {key: _finite(item) for key, item in value.items()}
-    if isinstance(value, list | tuple):
-        return [_finite(item) for item in value]
-    return value
-
-
 def one_line(text: str) -> str:
-    """Collapse a multi-line message into a single line for a stderr note."""
+    """Collapse a multi-line message into a single line."""
     return " ".join(text.split())
 
 
@@ -101,91 +72,114 @@ class Printer:
         quiet: bool = False,
         color: bool = False,
         files_only: bool = False,
-        out: TextIO | None = None,
-        err: TextIO | None = None,
     ) -> None:
         self.fmt = fmt
         self.quiet = quiet
         self.color = color
         self.files_only = files_only
-        self.out = out or sys.stdout
-        self.err = err or sys.stderr
 
     @property
     def is_json(self) -> bool:
         return self.fmt == "json"
 
     def _paint(self, text: str, code: str) -> str:
+        """Color a text, which must not bring escape sequences of its own."""
+        text = sanitize_terminal_text(text)
         return f"\x1b[{code}m{text}\x1b[0m" if self.color else text
 
     def note(self, message: str) -> None:
         if message and not self.quiet:
-            self.err.write(clean_text(f"codesearch: {one_line(message)}\n"))
-
-    def json(self, payload: dict[str, Any]) -> None:
-        text = json.dumps(
-            _finite(payload), indent=2, ensure_ascii=False, allow_nan=False, default=str
-        )
-        self.out.write(clean_text(text) + "\n")
+            print(f"Note: {sanitize_terminal_text(one_line(message))}", file=sys.stderr)
 
     def emit(self, payload: Any, render: Callable[[], str]) -> None:
         """Print ``payload`` (a dict or dataclass) as JSON, or the rendered text."""
         if not self.is_json:
             self.text(render())
         elif is_dataclass(payload) and not isinstance(payload, type):
-            self.json(asdict(payload))
+            emit_json(asdict(payload))
         else:
-            self.json(payload)
+            emit_json(payload)
 
     def text(self, text: str) -> None:
         if text:
-            self.out.write(clean_text(text.rstrip("\n")) + "\n")
+            print(sanitize_terminal_text(text.rstrip("\n")))
+
+    def found(
+        self,
+        hits: Sequence[Hit],
+        *,
+        truncated: bool,
+        notes: Sequence[str],
+        render: Callable[[], None] | None = None,
+        **details: Any,
+    ) -> None:
+        """Print the hits of a search and the notes on them.
+
+        ``render`` replaces the plain list of hits, and ``details`` are further
+        fields of the JSON object.
+        """
+        for note in notes:
+            self.note(note)
+        if self.is_json:
+            results = [hit.to_json() for hit in hits]
+            emit_json(
+                make_list_envelope(results, truncated=truncated, notes=list(notes), **details)
+            )
+        elif render:
+            render()
+        else:
+            self.hits(hits)
+        if truncated and not self.quiet:
+            warn_truncated(len(hits), hint="use -n for more")
 
     def heading(self, text: str) -> None:
         """Section title for grouped multi-codebase output (not in ``--files`` mode)."""
         if self.files_only:
             return
-        title = f"## {text}" if self.fmt == "markdown" else self._paint(f"==> {text} <==", _BOLD)
-        self.out.write(clean_text(title) + "\n\n")
+        if self.fmt == "markdown":
+            print(f"## {sanitize_terminal_text(text)}\n")
+        else:
+            print(self._paint(f"==> {text} <==", _BOLD) + "\n")
 
-    def hits(self, hits: list[Hit]) -> None:
+    def hits(self, hits: Sequence[Hit]) -> None:
         """Render hits as file paths, Markdown, or terminal text."""
         if self.files_only:
-            seen = dict.fromkeys(h.display_path for h in hits)
-            self.out.writelines(clean_text(f"{path}\n") for path in seen)
+            for path in dict.fromkeys(hit.display_path for hit in hits):
+                print(sanitize_terminal_text(path))
             return
         render = self._markdown if self.fmt == "markdown" else self._text
         for hit in hits:
-            self.out.write(clean_text(render(hit)) + "\n")
+            print(render(hit) + "\n")
 
     def _text(self, hit: Hit) -> str:
         r = hit.result
         score = self._paint(f"(score {r.score:.2f})", _DIM)
         if r.point_type == "file":
-            meta = ", ".join(
-                [r.language] + ([f"{r.line_count} lines"] if r.line_count is not None else [])
-            )
-            lines = [f"{self._paint(hit.display_path, _MAGENTA)}  [file: {meta}]  {score}"]
+            size = f", {r.line_count} lines" if r.line_count is not None else ""
+            path = self._paint(hit.display_path, _MAGENTA)
+            lines = [f"{path}  [file: {r.language}{size}]  {score}"]
             if r.summary:
-                lines.append(f"    {one_line(r.summary)[:SUMMARY_CHARS]}")
-            return "\n".join(lines) + "\n"
+                summary = sanitize_terminal_text(one_line(r.summary)[:SUMMARY_CHARS])
+                lines.append(f"    {summary}")
+            return "\n".join(lines)
 
         location = hit.display_path
         if r.start_line is not None:
             location += f":{r.start_line}-{r.end_line}"
         kind = f"{r.chunk_type or 'chunk'}: {r.name or 'unnamed'}"
-        lines = [f"{self._paint(location, _MAGENTA)}  [{self._paint(kind, _BOLD)}]  {score}"]
-        lines.extend(self._snippet(r))
-        return "\n".join(lines) + "\n"
+        heading = f"{self._paint(location, _MAGENTA)}  [{self._paint(kind, _BOLD)}]  {score}"
+        return "\n".join([heading, *self._snippet(r)])
 
     def _snippet(self, r: SearchResult) -> list[str]:
-        body = (r.content or "").rstrip().splitlines()
-        if not body:
+        # Only "\n" counts as a line here, as in the line numbers of the index.
+        body = (r.content or "").rstrip().split("\n")
+        if body == [""]:
             return []
         first = r.start_line or 1
         width = len(str(first + min(len(body), SNIPPET_LINES) - 1))
         lines = [
-            f"  {self._paint(str(first + i).rjust(width), _GREEN)}  {line.rstrip()}"
+            f"  {self._paint(str(first + i).rjust(width), _GREEN)}  "
+            f"{sanitize_terminal_text(line.rstrip())}"
             for i, line in enumerate(body[:SNIPPET_LINES])
         ]
         if len(body) > SNIPPET_LINES:
@@ -199,12 +193,12 @@ class Printer:
             lines = [f"### `{hit.display_path}` ({r.language}, score {r.score:.2f})"]
             if r.summary:
                 lines.append(f"> {one_line(r.summary)[:SUMMARY_CHARS]}")
-            return "\n".join(lines) + "\n"
-        span = f":{r.start_line}-{r.end_line}" if r.start_line is not None else ""
-        lines = [
-            f"### `{hit.display_path}{span}` {r.chunk_type or 'chunk'} "
-            f"`{r.name or 'unnamed'}` (score {r.score:.2f})"
-        ]
-        if r.content:
-            lines.append(f"```{r.language}\n{r.content.rstrip()}\n```")
-        return "\n".join(lines) + "\n"
+        else:
+            span = f":{r.start_line}-{r.end_line}" if r.start_line is not None else ""
+            lines = [
+                f"### `{hit.display_path}{span}` {r.chunk_type or 'chunk'} "
+                f"`{r.name or 'unnamed'}` (score {r.score:.2f})"
+            ]
+            if r.content:
+                lines.append(code_fence(r.content.rstrip(), r.language))
+        return sanitize_terminal_text("\n".join(lines))

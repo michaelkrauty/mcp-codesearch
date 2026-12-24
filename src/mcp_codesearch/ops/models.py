@@ -7,38 +7,44 @@ from typing import TYPE_CHECKING, Literal
 
 if TYPE_CHECKING:
     from mcp_codesearch.services.indexing_service import IndexingStats
-    from mcp_codesearch.services.search_service import SearchResponse
     from mcp_codesearch.storage.qdrant import SearchResult
 
-ErrorCode = Literal["validation", "not_found", "unavailable", "git", "index", "internal"]
+# Named as in vector_core.errors.ErrorCode, as far as that has them.
+ErrorCode = Literal[
+    "invalid_input",
+    "not_found",
+    "conflict",
+    "index_error",
+    "git_error",
+    "embedding_service_error",
+    "qdrant_error",
+    "internal_error",
+]
 
 
 class OpError(Exception):
     """An operation failure carrying a user-facing message.
 
-    ``message`` is frontend-neutral. ``mcp_message``, when set, is the exact text
-    the MCP tools have always returned for this failure.
+    ``mcp_message``, when set, replaces ``message`` for MCP clients, whose way to
+    follow the advice in it differs from a command.
     """
 
     def __init__(
         self,
         message: str,
-        code: ErrorCode = "internal",
+        code: ErrorCode = "internal_error",
         *,
         mcp_message: str | None = None,
     ) -> None:
         super().__init__(message)
         self.message = message
         self.code: ErrorCode = code
-        self.mcp_message = mcp_message
+        self.mcp_message = message if mcp_message is None else mcp_message
 
     @property
     def exit_code(self) -> int:
         """Process exit status: 2 for invalid input, 1 for runtime failures."""
-        return 2 if self.code == "validation" else 1
-
-    def for_mcp(self) -> str:
-        return self.message if self.mcp_message is None else self.mcp_message
+        return 2 if self.code == "invalid_input" else 1
 
 
 @dataclass(frozen=True)
@@ -72,79 +78,75 @@ class IndexInfo:
         return f"{head} ({langs or 'no languages'}) in {stats.indexing_time_ms}ms"
 
 
-@dataclass
+@dataclass(frozen=True)
+class Scope:
+    """Where to search for a path: a codebase, and the part of it that is meant."""
+
+    root: str
+    prefix: str = ""  # directory of the codebase, or "" for all of it
+
+
+@dataclass(kw_only=True)
 class SearchOpResult:
-    path: str
-    index: IndexInfo
-    response: SearchResponse
+    """Hits in one codebase."""
 
-    @property
-    def results(self) -> list[SearchResult]:
-        return self.response.raw_results
-
-    @property
-    def inferred_language(self) -> str | None:
-        return self.response.inferred_language
-
-
-@dataclass
-class MultiSearchSection:
-    """One codebase's outcome in a grouped multi-codebase search."""
-
-    path: str  # as supplied by the caller
-    abs_path: str
+    path: str  # root of the codebase, which the paths of the hits are relative to
+    prefix: str = ""  # directory of it that was asked for, if not all of it
     index: IndexInfo = field(default_factory=IndexInfo)
     results: list[SearchResult] = field(default_factory=list)
-    formatted: str = ""
+    truncated: bool = False  # more was found than the limit admits
+    warning: str = ""  # why these are keyword matches only
+    inferred_language: str | None = None  # language the query suggests, if unfiltered
+
+
+@dataclass(kw_only=True)
+class ChangedSearchOpResult(SearchOpResult):
+    since: str
+    changed_files: set[str]
+    searched_files: int = 0  # changed files that the path filters admit
+    candidates: int = 0  # retrieved before intersecting with the changed files
+    pushdown: bool = True
+    post_filtered: bool = False
+
+
+@dataclass(kw_only=True)
+class ReferencesOpResult(SearchOpResult):
+    symbol: str
+
+
+@dataclass(kw_only=True)
+class MultiSearchSection(SearchOpResult):
+    """One codebase's outcome in a search over several."""
+
+    source: str  # codebase path as supplied by the caller
     error: OpError | None = None
 
 
-@dataclass
+@dataclass(frozen=True)
 class GlobalSearchHit:
     """A result in a cross-codebase ranking, tagged with its source codebase."""
 
     rank: int
     source: str  # codebase path as supplied by the caller
-    abs_source: str
+    root: str
     rrf_score: float
     result: SearchResult
 
 
 @dataclass
 class MultiSearchOpResult:
+    """Hits in several codebases: in the sections, or with ``global_ranking`` in ``hits``."""
+
     global_ranking: bool
-    sections: list[MultiSearchSection] = field(default_factory=list)
+    sections: list[MultiSearchSection]
     hits: list[GlobalSearchHit] = field(default_factory=list)
-    skipped: list[tuple[str, str]] = field(default_factory=list)  # (path, reason)
-    indexes: dict[str, IndexInfo] = field(default_factory=dict)  # global ranking, by path
+    truncated: bool = False
+    warning: str = ""
 
-
-@dataclass
-class ChangedSearchOpResult:
-    path: str
-    since: str
-    changed_files: set[str]
-    index: IndexInfo = field(default_factory=IndexInfo)
-    results: list[SearchResult] = field(default_factory=list)
-    candidates: int = 0  # retrieved before intersecting with the changed files
-    pushdown: bool = True
-    post_filtered: bool = False
-
-
-@dataclass
-class SimilarOpResult:
-    path: str
-    index: IndexInfo
-    results: list[SearchResult]
-    fallback_warning: str = ""
-
-
-@dataclass
-class ReferencesOpResult:
-    path: str
-    symbol: str
-    index: IndexInfo
-    results: list[SearchResult]
+    @property
+    def failed(self) -> list[tuple[str, OpError]]:
+        """The codebases that could not be searched, and why."""
+        return [(s.source, s.error) for s in self.sections if s.error is not None]
 
 
 @dataclass
@@ -176,16 +178,11 @@ class CollectionEntry:
 
 
 @dataclass
-class CollectionsListResult:
-    collections: list[CollectionEntry] = field(default_factory=list)
-    retained: list[CollectionEntry] = field(default_factory=list)
-
-
-@dataclass
 class DeleteCollectionResult:
     target: str  # collection ID or resolved codebase path
+    collection: str
     by_id: bool
-    deleted: bool
+    deleted: bool  # False for a dry run, which found it
 
 
 @dataclass
@@ -196,4 +193,3 @@ class CleanupOrphansResult:
     skipped: list[str] = field(default_factory=list)
     orphans: list[str] = field(default_factory=list)  # confirmed gone at classification
     deleted: list[str] = field(default_factory=list)
-    failed: list[str] = field(default_factory=list)  # "name: reason"

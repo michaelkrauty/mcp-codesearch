@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+import errno
 import logging
 import os
 import sys
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
+from functools import partial
 from pathlib import Path
 
 import pathspec
@@ -18,8 +20,24 @@ from .notebook import extract_notebook_source
 
 logger = logging.getLogger(__name__)
 
+# Receives the relative path of what exists but cannot be read, so that a caller does
+# not take it for deleted. The path of a directory ends with a slash, and that of the
+# codebase itself is "".
+OnError = Callable[[str], object]
 
-def _safe_read_file(file_path: Path) -> str | None:
+
+def _report(on_error: OnError | None, rel_path: str, error: OSError) -> None:
+    """Report a failure, unless it means that the path is gone or became a symlink."""
+    if rel_path and error.errno in (errno.ENOENT, errno.ENOTDIR, errno.ELOOP):
+        return
+    logger.info("Cannot read %s: %s", rel_path or "the codebase", error)
+    if on_error:
+        on_error(rel_path)
+
+
+def _safe_read_file(
+    file_path: Path, on_error: Callable[[OSError], object] | None = None
+) -> str | None:
     """Read file atomically without following symlinks (TOCTOU-safe).
 
     This prevents race conditions where a file could be replaced with a symlink
@@ -27,6 +45,7 @@ def _safe_read_file(file_path: Path) -> str | None:
 
     Args:
         file_path: Path to the file to read
+        on_error: Gets the error if the file cannot be opened or read
 
     Returns:
         File contents as string, or None if file is a symlink, doesn't exist,
@@ -45,8 +64,10 @@ def _safe_read_file(file_path: Path) -> str | None:
         with os.fdopen(fd, "r", encoding="utf-8", newline="") as f:
             fd = -1  # fdopen took ownership
             return f.read()
-    except OSError:
+    except OSError as e:
         # Symlink, doesn't exist, or permission denied
+        if on_error:
+            on_error(e)
         return None
     except UnicodeDecodeError as e:
         logger.warning("Skipping invalid UTF-8 source %s: %s", file_path, e)
@@ -63,7 +84,9 @@ def _safe_read_file(file_path: Path) -> str | None:
                 pass
 
 
-def _read_indexable_content(file_path: Path) -> str | None:
+def _read_indexable_content(
+    file_path: Path, on_error: Callable[[OSError], object] | None = None
+) -> str | None:
     """Read a file's content for indexing, converting notebooks to their code.
 
     ``.ipynb`` files are reduced to the source of their code cells (see
@@ -72,7 +95,7 @@ def _read_indexable_content(file_path: Path) -> str | None:
     the file can't be read (mirroring ``_safe_read_file``) or when a notebook has no
     extractable code, so callers skip it via their existing ``is None`` guard.
     """
-    content = _safe_read_file(file_path)
+    content = _safe_read_file(file_path, on_error)
     if content is None:
         return None
     if file_path.suffix.lower() == ".ipynb":
@@ -169,7 +192,12 @@ class FileMetadata(BaseModel):
     content_hash: str
 
 
-def _load_ignore_spec(path: Path) -> pathspec.GitIgnoreSpec | None:
+# Ignore rules, each with the directory it applies to as a path prefix ("" for the
+# root, else "src/app/"), ordered from the root down.
+_IgnoreSpecs = list[tuple[str, pathspec.GitIgnoreSpec]]
+
+
+def _load_ignore_spec(path: str) -> pathspec.GitIgnoreSpec | None:
     """Parse a gitignore-syntax file into a spec, or None if absent/unreadable."""
     try:
         with open(path, encoding="utf-8", errors="ignore") as f:
@@ -178,33 +206,21 @@ def _load_ignore_spec(path: Path) -> pathspec.GitIgnoreSpec | None:
         return None
 
 
-def _load_gitignore(codebase_path: Path) -> pathspec.GitIgnoreSpec | None:
-    """Load root-level .gitignore patterns (kept for backwards compatibility)."""
-    return _load_ignore_spec(codebase_path / ".gitignore")
+def _dir_ignore_specs(directory: str, prefix: str) -> _IgnoreSpecs:
+    """Rules of the ignore files directly in ``directory`` (e.g. its own .gitignore)."""
+    loaded = (_load_ignore_spec(os.path.join(directory, name)) for name in _IGNORE_FILENAMES)
+    return [(prefix, spec) for spec in loaded if spec is not None]
 
 
-def _dir_ignore_specs(directory: Path) -> list[tuple[Path, pathspec.GitIgnoreSpec]]:
-    """Ignore specs defined directly in ``directory`` (e.g. its own .gitignore)."""
-    specs: list[tuple[Path, pathspec.GitIgnoreSpec]] = []
-    for name in _IGNORE_FILENAMES:
-        spec = _load_ignore_spec(directory / name)
-        if spec is not None:
-            specs.append((directory, spec))
-    return specs
-
-
-def _root_ignore_specs(root: Path) -> list[tuple[Path, pathspec.GitIgnoreSpec]]:
+def _root_ignore_specs(root: str) -> _IgnoreSpecs:
     """Root-level specs: ``.git/info/exclude`` (lowest precedence), then ignore files.
 
     The user's global ``core.excludesFile`` is intentionally not consulted, so that
     indexing stays reproducible and independent of per-machine git configuration.
     """
-    specs: list[tuple[Path, pathspec.GitIgnoreSpec]] = []
-    info_exclude = _load_ignore_spec(root / ".git" / "info" / "exclude")
-    if info_exclude is not None:
-        specs.append((root, info_exclude))
-    specs.extend(_dir_ignore_specs(root))
-    return specs
+    info_exclude = _load_ignore_spec(os.path.join(root, ".git", "info", "exclude"))
+    specs = [("", info_exclude)] if info_exclude is not None else []
+    return specs + _dir_ignore_specs(root, "")
 
 
 def _detect_language(path: Path) -> str | None:
@@ -213,38 +229,49 @@ def _detect_language(path: Path) -> str | None:
 
 
 def _is_ignored(
-    abs_path: Path,
-    rel_to_root: str,
-    specs: list[tuple[Path, pathspec.GitIgnoreSpec]],
-    exclude_spec: pathspec.GitIgnoreSpec | None,
-    *,
-    is_dir: bool,
+    rel_path: str,
+    specs: _IgnoreSpecs,
+    exclude_spec: pathspec.GitIgnoreSpec | None = None,
 ) -> bool:
     """Decide whether a path is excluded by the accumulated ignore specs.
 
     Mirrors git precedence: the programmatic ``exclude_spec`` wins outright, then
     the deepest matching ignore file decides (``!`` negations re-include the path),
-    falling back to shallower files and finally ``.git/info/exclude``.
-
-    ``specs`` are ordered root -> deep; each is matched relative to its own base
-    directory. A trailing slash is appended for directories so that directory-only
-    patterns such as ``build/`` match.
+    falling back to shallower files and finally ``.git/info/exclude``. A directory
+    needs a trailing slash to match directory-only patterns such as ``build/``.
     """
-    suffix = "/" if is_dir else ""
-    if exclude_spec is not None and exclude_spec.match_file(rel_to_root + suffix):
+    if exclude_spec is not None and exclude_spec.match_file(rel_path):
         return True
-    # Deepest spec first: the most specific ignore file takes precedence.
-    for base, spec in reversed(specs):
-        try:
-            rel = str(abs_path.relative_to(base))
-        except ValueError:
-            continue
-        result = spec.check_file(rel + suffix)
-        if result.include is not None:
-            # include=True  -> matched an ignore pattern  -> excluded
-            # include=False -> matched a negation pattern  -> re-included
-            return result.include
+    for prefix, spec in reversed(specs):
+        include = spec.check_file(rel_path[len(prefix) :]).include
+        if include is not None:
+            # True: an ignore pattern matched. False: a negation re-includes the path.
+            return include
     return False
+
+
+def _is_pruned(name: str, rel_path: str, specs: _IgnoreSpecs) -> bool:
+    """Whether the walk leaves out a directory, by its name or an ignore rule.
+
+    Git does not descend into ignored directories either. The programmatic
+    ``exclude_patterns`` do not prune: they have always been matched against files,
+    so that a later ``!dir/keep.py`` can re-include one.
+    """
+    return (
+        name.startswith(".") or name in _ALWAYS_EXCLUDE_DIRS or _is_ignored(f"{rel_path}/", specs)
+    )
+
+
+def walk_reaches(root: Path, directory: Path) -> bool:
+    """Whether indexing ``root`` includes ``directory``, a resolved path below it."""
+    path, prefix = str(root), ""
+    specs = _root_ignore_specs(path)
+    for name in directory.relative_to(root).parts:
+        if _is_pruned(name, prefix + name, specs):
+            return False
+        path, prefix = os.path.join(path, name), f"{prefix}{name}/"
+        specs = specs + _dir_ignore_specs(path, prefix)
+    return True
 
 
 def _walk_codebase(  # noqa: PLR0912
@@ -252,8 +279,9 @@ def _walk_codebase(  # noqa: PLR0912
     extensions: set[str],
     max_size: int,
     exclude_spec: pathspec.GitIgnoreSpec | None = None,
-) -> Iterator[tuple[Path, str, os.stat_result]]:
-    """Walk a codebase, yielding ``(abs_path, rel_path, stat)`` for indexable files.
+    on_error: OnError | None = None,
+) -> Iterator[tuple[str, os.stat_result]]:
+    """Walk a codebase, yielding ``(rel_path, stat)`` for indexable files.
 
     This is the single traversal shared by :func:`discover_files` and
     :func:`scan_file_metadata` so the two cannot drift apart. It handles directory
@@ -262,68 +290,63 @@ def _walk_codebase(  # noqa: PLR0912
     ``.git/info/exclude``, symlink and hidden-file skipping, extension filtering,
     and size limits. Ignore files are honored at every directory level, matching
     git's "deeper files override shallower" semantics.
+
+    The order is that of a top-down ``os.walk``: a directory's files, then its
+    subdirectories. The type of an entry comes with the listing, so only files that
+    can be indexed cost a system call.
     """
-    # Accumulated specs per directory, ordered root -> deep. Parent lists are
-    # shared by reference when a directory adds no specs of its own.
-    specs_by_dir: dict[Path, list[tuple[Path, pathspec.GitIgnoreSpec]]] = {}
+    # Directories to visit, each with its path prefix and its parent's specs.
+    pending: list[tuple[str, str, _IgnoreSpecs]] = [(str(codebase_path), "", [])]
+    while pending:
+        directory, prefix, specs = pending.pop()
+        try:
+            with os.scandir(directory) as scan:
+                entries = list(scan)
+        except OSError as e:
+            _report(on_error, prefix, e)
+            continue
+        if not prefix:
+            specs = _root_ignore_specs(directory)
+        elif any(entry.name in _IGNORE_FILENAMES for entry in entries):
+            specs = specs + _dir_ignore_specs(directory, prefix)
 
-    # followlinks=False prevents infinite loops from symlinks pointing to parents.
-    for root, dirs, files in os.walk(codebase_path, followlinks=False):
-        root_path = Path(root)
-        rel_root = root_path.relative_to(codebase_path)
-
-        if root_path == codebase_path:
-            current_specs = _root_ignore_specs(codebase_path)
-        else:
-            parent_specs = specs_by_dir.get(root_path.parent, [])
-            local_specs = _dir_ignore_specs(root_path)
-            current_specs = parent_specs + local_specs if local_specs else parent_specs
-        specs_by_dir[root_path] = current_specs
-
-        # Prune directories in place: never-traversed dirs, dot dirs, symlinks, and
-        # directories excluded by ignore rules (git does not descend into them).
-        kept_dirs = []
-        for d in dirs:
-            if d in _ALWAYS_EXCLUDE_DIRS or d.startswith("."):
+        subdirectories: list[tuple[str, str, _IgnoreSpecs]] = []
+        for entry in entries:
+            name = entry.name
+            rel_path = prefix + name
+            try:
+                # Not following symlinks prevents infinite loops from links to parents.
+                if name.startswith(".") or entry.is_symlink():
+                    continue
+                is_dir = entry.is_dir()
+            except OSError as e:  # possible where a listing does not tell the type
+                _report(on_error, rel_path, e)
                 continue
-            dir_path = root_path / d
-            if dir_path.is_symlink():
+            if is_dir:
+                if not _is_pruned(name, rel_path, specs):
+                    subdirectories.append((entry.path, f"{rel_path}/", specs))
                 continue
-            # exclude_spec (the programmatic exclude_patterns) is intentionally NOT
-            # applied to directory pruning: historically it matched at file level only,
-            # so pruning here would change behavior (e.g. a later "!dir/keep.py" could no
-            # longer re-include a child). Nested .gitignore / .codesearchignore specs DO
-            # prune directories, matching git's non-recursion into excluded subtrees.
-            if _is_ignored(dir_path, str(rel_root / d), current_specs, None, is_dir=True):
-                continue
-            kept_dirs.append(d)
-        dirs[:] = kept_dirs
-
-        for filename in files:
-            if filename.startswith("."):
-                continue
-            file_path = root_path / filename
-            if file_path.is_symlink():
-                continue
-            if file_path.suffix.lower() not in extensions:
-                continue
-            rel_path = str(rel_root / filename)
-            if _is_ignored(file_path, rel_path, current_specs, exclude_spec, is_dir=False):
+            extension = os.path.splitext(name)[1].lower()
+            if extension not in extensions or _is_ignored(rel_path, specs, exclude_spec):
                 continue
             try:
-                stat = file_path.stat()
+                rel_path.encode("utf-8")  # or it could not be stored
+                stat = entry.stat(follow_symlinks=False)
+            except UnicodeEncodeError:
+                logger.warning("Skipping file %r, whose name is not valid UTF-8", rel_path)
+                continue
             except OSError as e:
-                logger.warning(f"Failed to stat file {rel_path}: {e}")
+                _report(on_error, rel_path, e)
                 continue
             # Notebooks are indexed by their (typically small) extracted code, not
             # their raw JSON, so cell outputs must not push a notebook past the
-            # raw-size limit — that would exclude it from discovery and the metadata
+            # raw-size limit: that would exclude it from discovery and the metadata
             # scan, and the next incremental pass would then delete it from the
             # index. Empty files are still skipped.
-            is_notebook = file_path.suffix.lower() == ".ipynb"
-            if stat.st_size == 0 or (stat.st_size > max_size and not is_notebook):
+            if stat.st_size == 0 or (stat.st_size > max_size and extension != ".ipynb"):
                 continue
-            yield file_path, rel_path, stat
+            yield rel_path, stat
+        pending.extend(reversed(subdirectories))
 
 
 def discover_files(
@@ -349,9 +372,8 @@ def discover_files(
     max_size = (max_file_size_kb or settings.max_file_size_kb) * 1024
     exclude_spec = pathspec.GitIgnoreSpec.from_lines(exclude_patterns) if exclude_patterns else None
 
-    for file_path, rel_path, stat in _walk_codebase(
-        codebase_path, extensions, max_size, exclude_spec
-    ):
+    for rel_path, stat in _walk_codebase(codebase_path, extensions, max_size, exclude_spec):
+        file_path = codebase_path / rel_path
         # Read content (TOCTOU-safe; notebooks are reduced to their code cells)
         content = _read_indexable_content(file_path)
         if content is None:
@@ -374,25 +396,10 @@ def discover_files(
         )
 
 
-def get_file_hash(file_path: Path) -> str | None:
-    """Get hash of file content without loading full content."""
-    content = _safe_read_file(file_path)
-    return hash_content(content) if content is not None else None
-
-
-def get_file_stat(file_path: Path) -> tuple[float, int] | None:
-    """Get file mtime and size without reading content. Returns (mtime, size)."""
-    try:
-        stat = file_path.stat()
-        return (stat.st_mtime, stat.st_size)
-    except OSError as e:
-        logger.debug(f"Cannot stat file {file_path}: {e}")
-        return None
-
-
 def read_specific_files(
     codebase_path: str | Path,
     relative_paths: set[str],
+    on_error: OnError | None = None,
 ) -> Iterator[FileInfo]:
     """
     Read only specific files by their relative paths.
@@ -404,6 +411,7 @@ def read_specific_files(
     Args:
         codebase_path: Root path of codebase
         relative_paths: Set of relative paths to read
+        on_error: Gets each path that exists but cannot be read
 
     Yields:
         FileInfo for each valid file
@@ -421,26 +429,23 @@ def read_specific_files(
             logger.warning(f"Path traversal attempt blocked: {rel_path}")
             continue
 
-        # Skip if doesn't exist or is symlink
-        if not resolved.exists() or resolved.is_symlink():
-            continue
-
         # Detect language
         language = _detect_language(resolved)
         if not language:
             continue
 
         # Get stats
+        report = partial(_report, on_error, rel_path)
         try:
             stat = resolved.stat()
-            if stat.st_size == 0:
-                continue
         except OSError as e:
-            logger.warning(f"Failed to stat file {rel_path}: {e}")
+            report(e)
+            continue
+        if stat.st_size == 0:
             continue
 
         # Read content (TOCTOU-safe; notebooks are reduced to their code cells)
-        content = _read_indexable_content(resolved)
+        content = _read_indexable_content(resolved, report)
         if content is None:
             logger.debug(f"Skipping file {rel_path}: could not read (symlink or permission issue)")
             continue
@@ -461,6 +466,7 @@ def scan_file_metadata(
     codebase_path: str | Path,
     include_extensions: set[str] | None = None,
     max_file_size_kb: int | None = None,
+    on_error: OnError | None = None,
 ) -> Iterator[tuple[str, float, int]]:
     """
     Fast scan returning only (rel_path, mtime, size) for each file.
@@ -470,6 +476,9 @@ def scan_file_metadata(
     the same directory pruning and ignore rules as discover_files(), so change
     detection and full indexing agree on which files are indexable.
 
+    ``on_error`` gets each path that exists but cannot be read, as no file below it is
+    yielded.
+
     Yields:
         Tuple of (rel_path, mtime, size_bytes)
     """
@@ -477,5 +486,5 @@ def scan_file_metadata(
     extensions = include_extensions or settings.code_extensions
     max_size = (max_file_size_kb or settings.max_file_size_kb) * 1024
 
-    for _file_path, rel_path, stat in _walk_codebase(codebase_path, extensions, max_size):
+    for rel_path, stat in _walk_codebase(codebase_path, extensions, max_size, on_error=on_error):
         yield (rel_path, stat.st_mtime, stat.st_size)

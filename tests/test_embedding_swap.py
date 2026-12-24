@@ -158,9 +158,12 @@ async def test_index_status_shows_identity_and_profile(
     if indexed:
         service._embedder.resolve_identity = AsyncMock()
         await service.index(str(root))
-    monkeypatch.setattr(indexing_tools, "get_indexing_service", AsyncMock(return_value=service))
+    monkeypatch.setattr(singletons, "get_indexing_service", AsyncMock(return_value=service))
+    monkeypatch.setattr(singletons, "get_storage", AsyncMock(return_value=service._storage))
     output = await indexing_tools.index_status(str(root))
     assert output.startswith("Codebase:" if indexed else "Not indexed:")
+    # An MCP client can call the tool, but not run the command.
+    assert ("Run index_codebase" in output) is not indexed and "codesearch index" not in output
     identity = service._storage.identity
     for line in (
         "Model: code-model",
@@ -179,16 +182,17 @@ async def test_retire_rejects_invalid_fingerprint(make_service, fingerprint):
         await make_service().retire_embedding_generation(fingerprint, dry_run=False)
 
 
-async def test_retire_refuses_active_generation(retired, monkeypatch):
+async def test_retire_refuses_active_generation(retired, monkeypatch, tool_error):
     _old, active, _names = retired
     fingerprint = active._storage.identity.fingerprint
     with pytest.raises(ValueError, match="active"):
         await active.retire_embedding_generation(fingerprint, dry_run=False)
-    monkeypatch.setattr(collections_tools, "get_indexing_service", AsyncMock(return_value=active))
+    monkeypatch.setattr(singletons, "get_indexing_service", AsyncMock(return_value=active))
     output = await collections_tools.manage_collections(
         action="retire", fingerprint=fingerprint, dry_run=False
     )
-    assert output.startswith("Error: Cannot retire the active")
+    code, message = tool_error(output)
+    assert code == "invalid_input" and message.startswith("Cannot retire the active")
     assert len(await active._storage.list_collections()) == 1
 
 
@@ -199,7 +203,7 @@ async def test_retire_dry_run_changes_nothing(retired, monkeypatch):
     assert result["dry_run"] and result["collections"] == names
     assert str(old._global_vocab.db_path) in result["vocabulary_files"]
     assert result["journal"] == {"index_intents": 1, "journal_metadata": 1}
-    monkeypatch.setattr(collections_tools, "get_indexing_service", AsyncMock(return_value=active))
+    monkeypatch.setattr(singletons, "get_indexing_service", AsyncMock(return_value=active))
     output = await collections_tools.manage_collections(action="retire", fingerprint=fingerprint)
     assert output.startswith("Dry run") and all(name in output for name in names)
     assert sorted(await old._storage.list_collections()) == names
@@ -214,7 +218,7 @@ async def test_retire_removes_only_that_generation(retired, cache_dir, monkeypat
     sidecars = [cache_dir / f"{vocab.name}{suffix}" for suffix in ("-wal", "-shm", ".lock")]
     for path in sidecars:
         path.touch()
-    monkeypatch.setattr(collections_tools, "get_indexing_service", AsyncMock(return_value=active))
+    monkeypatch.setattr(singletons, "get_indexing_service", AsyncMock(return_value=active))
     output = await collections_tools.manage_collections(
         action="retire", fingerprint=old._storage.identity.fingerprint, dry_run=False
     )
@@ -246,12 +250,17 @@ async def test_retire_leaves_generation_unchanged_when_locked_then_finishes(reti
     assert await old._storage.list_collections() == []
 
 
-async def test_retire_keeps_vocabulary_while_generation_is_busy(retired):
+async def test_retire_keeps_vocabulary_while_generation_is_busy(retired, monkeypatch, tool_error):
     old, active, names = retired
+    fingerprint = old._storage.identity.fingerprint
+    monkeypatch.setattr(singletons, "get_indexing_service", AsyncMock(return_value=active))
     async with old._consistency_lock(shared=True):
-        result = await active.retire_embedding_generation(
-            old._storage.identity.fingerprint, dry_run=False
+        result = await active.retire_embedding_generation(fingerprint, dry_run=False)
+        output = await collections_tools.manage_collections(
+            action="retire", fingerprint=fingerprint, dry_run=False
         )
+    code, message = tool_error(output)
+    assert code == "conflict" and "in use" in message and "nothing deleted" in message
     assert not result["complete"]
     assert result["deleted_collections"] == []
     assert sorted(await old._storage.list_collections()) == names

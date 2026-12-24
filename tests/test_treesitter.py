@@ -1,5 +1,8 @@
 """Tests for tree-sitter parsing and chunk extraction."""
 
+from unittest.mock import patch
+
+from mcp_codesearch.indexer import treesitter
 from mcp_codesearch.indexer.treesitter import (
     DEFINITION_TYPES,
     LANGUAGE_MAP,
@@ -10,7 +13,9 @@ from mcp_codesearch.indexer.treesitter import (
     _get_node_name,
     _node_to_chunk_type,
     chunk_with_treesitter,
+    is_supported,
 )
+from mcp_codesearch.settings import settings
 
 
 class TestGetNodeName:
@@ -564,10 +569,6 @@ function standalone_function() {
 
     def test_parser_exception_returns_empty(self):
         """When parser lookup fails, returns empty list (line 233)."""
-        from unittest.mock import patch
-
-        from mcp_codesearch.indexer import treesitter
-
         # Clear cache to force fresh lookup
         original_cache = treesitter._parser_cache.copy()
         treesitter._parser_cache.clear()
@@ -593,8 +594,6 @@ function standalone_function() {
 
     def test_class_docstring_in_overview(self):
         """Class overview includes docstring (line 184)."""
-        from mcp_codesearch.settings import settings
-
         # Use low threshold to trigger class_overview
         original_threshold = settings.class_split_threshold
         settings.class_split_threshold = 1  # Force overview for any class
@@ -717,8 +716,6 @@ pub struct Rectangle {
 
     def test_class_overview_many_methods(self, large_class_code):
         """Class overview truncates >20 methods (line 218)."""
-        from mcp_codesearch.settings import settings
-
         original_threshold = settings.class_split_threshold
         settings.class_split_threshold = 1  # Force overview for any class
 
@@ -737,8 +734,6 @@ pub struct Rectangle {
 
     def test_is_supported_function(self):
         """is_supported returns True for supported languages (line 312)."""
-        from mcp_codesearch.indexer.treesitter import is_supported
-
         # Supported languages
         assert is_supported("python") is True
         assert is_supported("typescript") is True

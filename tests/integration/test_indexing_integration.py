@@ -13,24 +13,7 @@ from mcp_codesearch.server import (
 )
 from mcp_codesearch.storage.qdrant import QdrantStorage, collection_name
 
-from .conftest import requires_full_stack
-
-
-def is_error_result(result) -> bool:
-    """Check if result is an error response (string or dict)."""
-    if isinstance(result, dict):
-        return "error_code" in result
-    return isinstance(result, str) and "error" in result.lower()
-
-
-def error_contains(result, text: str) -> bool:
-    """Check if error message contains text (handles string or dict)."""
-    text_lower = text.lower()
-    if isinstance(result, dict):
-        msg = result.get("message", "").lower()
-        code = result.get("error_code", "").lower()
-        return text_lower in msg or text_lower in code
-    return text_lower in str(result).lower()
+from .conftest import error_contains, is_error_result, requires_full_stack, requires_qdrant
 
 
 class TestIncrementalIndexing:
@@ -166,6 +149,7 @@ if __name__ == "__main__":
             "abc123" in result.lower() or "Indexed" in result
         )
 
+    @requires_full_stack
     async def test_incremental_delete_file(self, git_codebase):
         """Deleting a file removes it from index via incremental path."""
         # Initial index
@@ -181,8 +165,7 @@ if __name__ == "__main__":
             path=str(git_codebase),
         )
 
-        # Should complete without error - incremental indexing handles deletions
-        assert isinstance(result, str)
+        assert "-1 deleted" in result and "utils.py" not in result
 
     @requires_full_stack
     async def test_incremental_no_changes(self, git_codebase):
@@ -216,9 +199,9 @@ if __name__ == "__main__":
             path=str(git_codebase),
         )
 
-        # Should handle deletions-only case
-        assert isinstance(result, str)
+        assert "+0 added, ~0 modified, -1 deleted" in result and "utils.py" not in result
 
+    @requires_full_stack
     async def test_incremental_multiple_operations(self, git_codebase):
         """Incremental index with add, modify, and delete in one pass."""
         # Initial index
@@ -245,8 +228,8 @@ def main(): print("modified_marker_xyz")
             path=str(git_codebase),
         )
 
-        # Should handle complex incremental update
-        assert isinstance(result, str)
+        assert "+1 added, ~1 modified, -1 deleted" in result
+        assert "added.py" in result and "utils.py" not in result
 
 
 class TestCleanupOrphans:
@@ -272,7 +255,7 @@ class TestCleanupOrphans:
             assert "No orphaned collections found" in result
         finally:
             # Cleanup the collection we created
-            await manage_collections(action="delete", path=str(tmp_path))
+            await manage_collections(action="delete", dry_run=False, path=str(tmp_path))
 
     async def test_cleanup_empty_database(self, cleanup_scope):
         """Cleanup with no collections in scope reports that."""
@@ -354,6 +337,7 @@ def second_function():
         # Should find second.py which was added in last commit
         assert "second" in result.lower() or "changed" in result.lower()
 
+    @requires_qdrant
     async def test_search_changed_not_git_repo(self, tmp_path):
         """Search changed on non-git directory returns error."""
         # Create non-git directory
@@ -413,7 +397,7 @@ def xylophone_kaleidoscope_function():
         assert "Indexed" in result or "Re-indexed" in result
 
         # Cleanup
-        await manage_collections(action="delete", path=str(tmp_path))
+        await manage_collections(action="delete", dry_run=False, path=str(tmp_path))
 
 
 @requires_full_stack
@@ -453,4 +437,4 @@ class Class{i}:
         assert "25" in status or "Indexed" in status
 
         # Cleanup
-        await manage_collections(action="delete", path=str(tmp_path))
+        await manage_collections(action="delete", dry_run=False, path=str(tmp_path))

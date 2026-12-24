@@ -2,12 +2,15 @@
 
 from __future__ import annotations
 
+import logging
 from pathlib import Path
 from typing import Any
 
 from pydantic import BaseModel, computed_field
 
 from .discovery import FileInfo, read_specific_files, scan_file_metadata
+
+logger = logging.getLogger(__name__)
 
 
 class ChangeSet(BaseModel):
@@ -26,31 +29,6 @@ class ChangeSet(BaseModel):
     @property
     def total_changes(self) -> int:
         return len(self.added) + len(self.modified) + len(self.deleted)
-
-
-def detect_changes(
-    codebase_path: str | Path,
-    indexed_files: dict[str, str],  # rel_path -> content_hash
-) -> ChangeSet:
-    """
-    Detect changes between current files and indexed state.
-
-    This is a compatibility wrapper that uses hash-only detection.
-    For faster detection, use detect_changes_fast with full metadata.
-
-    Args:
-        codebase_path: Root path of codebase
-        indexed_files: Map of relative path -> content hash from index
-
-    Returns:
-        ChangeSet with added, modified, deleted files
-    """
-    # Convert to metadata format for fast detection
-    indexed_metadata = {
-        path: {"file_hash": file_hash, "mtime": 0.0, "size_bytes": 0}
-        for path, file_hash in indexed_files.items()
-    }
-    return detect_changes_fast(codebase_path, indexed_metadata)
 
 
 def detect_changes_fast(
@@ -74,7 +52,8 @@ def detect_changes_fast(
 
     # Phase 1: Fast scan using mtime+size only (no file reads)
     current_stats: dict[str, tuple[float, int]] = {}  # path -> (mtime, size)
-    for rel_path, mtime, size in scan_file_metadata(codebase_path):
+    unreadable: list[str] = []
+    for rel_path, mtime, size in scan_file_metadata(codebase_path, on_error=unreadable.append):
         current_stats[rel_path] = (mtime, size)
 
     # Identify candidates for change
@@ -88,44 +67,32 @@ def detect_changes_fast(
     _DEFINITELY_MODIFIED_SIZE_THRESHOLD = 10
 
     for rel_path, (mtime, size) in current_stats.items():
-        if rel_path not in indexed_metadata:
+        meta = indexed_metadata.get(rel_path)
+        if meta is None:
             # Definitely new
             new_paths.add(rel_path)
+            continue
+        indexed_mtime = meta.get("mtime", 0.0)
+        size_change = abs(size - meta.get("size_bytes", 0))
+
+        # Fast check: if mtime and size are unchanged, the file is likely unchanged,
+        # unless mtime=0 in the index (legacy data), which needs the hash check
+        if mtime == indexed_mtime != 0 and not size_change:
+            continue
+        # If both mtime changed AND size differs significantly, skip the hash.
+        # Notebooks are indexed by their extracted code, so a large raw size delta
+        # (e.g. new cell outputs) does not imply the code changed: always
+        # hash-verify them. The suffix is compared as discovery detects notebooks.
+        if (
+            mtime != indexed_mtime
+            and size_change > _DEFINITELY_MODIFIED_SIZE_THRESHOLD
+            and Path(rel_path).suffix.lower() != ".ipynb"
+        ):
+            definitely_modified.add(rel_path)
         else:
-            meta = indexed_metadata[rel_path]
-            indexed_mtime = meta.get("mtime", 0.0)
-            indexed_size = meta.get("size_bytes", 0)
+            potentially_modified.add(rel_path)
 
-            mtime_changed = mtime != indexed_mtime
-            size_changed = size != indexed_size
-
-            # Fast check: if mtime and size unchanged, file is likely unchanged
-            if mtime_changed or size_changed:
-                # If both mtime changed AND size differs significantly, skip hash.
-                # Notebooks are indexed by their extracted code, so a large raw
-                # size delta (e.g. new cell outputs) does not imply the code
-                # changed — always hash-verify them rather than taking the
-                # size-based "definitely modified" shortcut.
-                if (
-                    mtime_changed
-                    and size_changed
-                    and abs(size - indexed_size) > _DEFINITELY_MODIFIED_SIZE_THRESHOLD
-                    # case-insensitive, matching how discovery detects notebooks
-                    and Path(rel_path).suffix.lower() != ".ipynb"
-                ):
-                    definitely_modified.add(rel_path)
-                else:
-                    potentially_modified.add(rel_path)
-            # If mtime=0 in index (legacy data), fall back to hash check
-            elif indexed_mtime == 0:
-                potentially_modified.add(rel_path)
-
-    # Find deleted files
-    deleted = [path for path in indexed_metadata if path not in seen_paths]
-
-    # If no potential changes, return early without reading any files
-    if not new_paths and not potentially_modified and not definitely_modified:
-        return ChangeSet(added=[], modified=[], deleted=deleted)
+    missing = [path for path in indexed_metadata if path not in seen_paths]
 
     # Phase 2: Read only the files we actually need (new + potentially/definitely modified)
     # This is more efficient than discover_files() which would scan everything
@@ -134,7 +101,7 @@ def detect_changes_fast(
     paths_to_read = new_paths | potentially_modified | definitely_modified
 
     read_paths: set[str] = set()
-    for file_info in read_specific_files(codebase_path, paths_to_read):
+    for file_info in read_specific_files(codebase_path, paths_to_read, unreadable.append):
         rel_path = file_info.rel_path
         read_paths.add(rel_path)
 
@@ -153,8 +120,20 @@ def detect_changes_fast(
     # A previously-indexed file that is now unindexable yields no FileInfo above
     # even though the metadata scan still reports it (so it isn't in `deleted`).
     # This happens when a notebook's code cells are removed or it becomes
-    # malformed, when a file is emptied, or when it becomes unreadable. Treat it
-    # as deleted so its now-stale chunks are removed from the index.
-    deleted.extend((potentially_modified | definitely_modified) - read_paths)
+    # malformed, or when a file is emptied. Treat it as deleted so its now-stale
+    # chunks are removed from the index.
+    missing.extend((potentially_modified | definitely_modified) - read_paths)
 
+    # Only what could be looked for is known to be gone. The rest can be on a network
+    # share that is offline, and stays in the index as it was.
+    out_of_reach = tuple(unreadable)
+    deleted = [path for path in missing if not path.startswith(out_of_reach)]
+    if len(deleted) < len(missing):
+        logger.warning(
+            "Keeping %d indexed files of %s, as these cannot be read: %s%s",
+            len(missing) - len(deleted),
+            codebase_path,
+            ", ".join(path or "everything" for path in out_of_reach[:3]),
+            ", ..." if len(out_of_reach) > 3 else "",
+        )
     return ChangeSet(added=added, modified=modified, deleted=deleted)

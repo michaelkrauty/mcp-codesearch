@@ -53,6 +53,7 @@ from mcp_codesearch.storage.qdrant import (
     EmbeddingDimMismatchError,
     EmbeddingModelMismatchError,
     QdrantStorage,
+    VocabularyMismatchError,
 )
 
 logger = logging.getLogger(__name__)
@@ -127,20 +128,6 @@ class IndexingStats(BaseModel):
     files_modified: int = 0
     files_deleted: int = 0
     new_tokens: int = 0  # New tokens added to global vocabulary
-
-    def to_response(self) -> dict[str, int | bool | dict[str, int]]:
-        """Convert to response dict for MCP tools."""
-        return {
-            "files_indexed": self.files_indexed,
-            "chunks_indexed": self.chunks_indexed,
-            "languages": self.languages,
-            "indexing_time_ms": self.indexing_time_ms,
-            "was_incremental": self.was_incremental,
-            "files_added": self.files_added,
-            "files_modified": self.files_modified,
-            "files_deleted": self.files_deleted,
-            "new_tokens": self.new_tokens,
-        }
 
 
 class VocabularyRepairStats(BaseModel):
@@ -277,16 +264,21 @@ class IndexingService:
         self,
         codebase_path: str,
         force: bool = False,
+        *,
+        retry_timeout: float | None = None,
     ) -> tuple[int, int, IndexingStats | None]:
         """
         Index a codebase (full or incremental).
 
         Uses cross-process file locking to prevent race conditions when multiple
-        Claude Code instances index the same codebase simultaneously.
+        clients index the same codebase simultaneously.
 
         Args:
             codebase_path: Path to the codebase root
             force: If True, force full re-index even if collection exists
+            retry_timeout: Seconds to keep retrying each embedding request while
+                the service is unavailable. The default outlasts a restart of it,
+                which is too long for a caller that only wants to search.
 
         Returns:
             Tuple of (files_indexed, chunks_indexed, stats)
@@ -319,15 +311,18 @@ class IndexingService:
                     await self._verify_embedding_model(col_name, abs_path)
                     await self._verify_embedding_deployment(col_name, abs_path)
                     await self._verify_embedding_identity(col_name)
+                    await self._reconcile_if_count_mismatch(col_name)
                     compatibility_verified = True
                 except (
                     EmbeddingDeploymentMismatchError,
                     EmbeddingDimMismatchError,
                     EmbeddingModelMismatchError,
+                    VocabularyMismatchError,
                 ):
                     # force=True is the escape hatch. An interrupted build is
-                    # resumable only in the same embedding space; otherwise
-                    # discard it and start the requested rebuild from scratch.
+                    # resumable only in the same embedding space and with the same
+                    # vocabulary; otherwise discard it and start the requested
+                    # rebuild from scratch.
                     resume_build = False
 
             if not exists or (force and not resume_build):
@@ -369,7 +364,7 @@ class IndexingService:
                     indexing_in_progress=True,
                 )
                 files = await _run_sync(lambda: list(discover_files(codebase_path)))
-                return await self._full_index(col_name, files, abs_path)
+                return await self._full_index(col_name, files, abs_path, retry_timeout)
             else:
                 # Reuse of an existing collection: make sure its stored vectors
                 # are still compatible with the current embedding model before
@@ -379,7 +374,7 @@ class IndexingService:
                     await self._verify_embedding_model(col_name, abs_path)
                     await self._verify_embedding_deployment(col_name, abs_path)
                     await self._verify_embedding_identity(col_name)
-                await self._reconcile_if_count_mismatch(col_name)
+                    await self._reconcile_if_count_mismatch(col_name)
 
                 # Incremental index with fast change detection
                 indexed_metadata = await self._storage.get_indexed_files_metadata(col_name)
@@ -394,7 +389,7 @@ class IndexingService:
                         )
                     return 0, 0, None
 
-                result = await self._incremental_index(col_name, changes, abs_path)
+                result = await self._incremental_index(col_name, changes, abs_path, retry_timeout)
                 if resume_build:
                     await self._storage.store_metadata(
                         col_name,
@@ -415,8 +410,8 @@ class IndexingService:
         The guard is deliberately query-agnostic: it gates *any* reuse of the
         collection — incremental indexing and search alike — not only dense
         queries. A dimension change leaves the whole collection unusable (new
-        points can't even be upserted into it), so steering the user to
-        ``force_reindex`` before any use is simpler and clearer than letting an
+        points can't even be upserted into it), so steering the user to a
+        forced rebuild before any use is simpler and clearer than letting an
         exact-only lookup limp along on a half-broken index.
 
         Only a *definite* mismatch raises. This is a no-op when the expected
@@ -508,7 +503,7 @@ class IndexingService:
                     "path": abs_path,
                     "embedding_identity": self._describe_identity(),
                     "message": (
-                        "Not indexed for this embedding identity. Run code_search to auto-index. "
+                        "Not indexed for the current embedding identity. "
                         "Retained generations are unchanged."
                     ),
                 }
@@ -653,14 +648,18 @@ class IndexingService:
         Token IDs remain append-only inside ``GlobalVocabulary``. Re-registering
         changes only this codebase's document frequencies and count, so existing
         sparse vectors keep referring to the same indices.
+
+        The points of a vocabulary that is gone would be counted under whatever
+        words now have their numbers, so a few of them are checked first.
         """
+        for text, indices in await self._storage.sample_documents(col_name):
+            if await _run_sync(self._global_vocab.vector_tokens, text, indices) is None:
+                raise VocabularyMismatchError(col_name)
+
         doc_frequencies: Counter[str] = Counter()
         doc_count = 0
         async for index_batch in self._storage.iter_stored_sparse_indices(col_name):
-            token_sets = await self._token_sets_from_indices(
-                index_batch,
-                source=col_name,
-            )
+            token_sets = await self._token_sets_from_indices(index_batch, col_name)
             for token_set in token_sets:
                 doc_frequencies.update(token_set)
             doc_count += len(token_sets)
@@ -676,19 +675,20 @@ class IndexingService:
     async def _token_sets_from_indices(
         self,
         documents: list[list[int]],
-        *,
-        source: str,
+        col_name: str,
     ) -> list[set[str]]:
-        """Map persisted sparse indices back to their append-only token names."""
+        """Map persisted sparse indices back to their append-only token names.
+
+        These are the tokens a document was counted with, whichever release split
+        its text, so removing them leaves nothing behind.
+        """
         unique_indices = sorted({index for document in documents for index in document})
         try:
             index_to_token = await _run_sync(
                 self._global_vocab.get_tokens_by_indices, unique_indices
             )
         except KeyError as exc:
-            raise RuntimeError(
-                f"{source} contains sparse indices absent from the vocabulary: {exc}"
-            ) from exc
+            raise VocabularyMismatchError(col_name) from exc
         return [{index_to_token[index] for index in document} for document in documents]
 
     async def _reconcile_if_count_mismatch(self, col_name: str) -> bool:
@@ -737,7 +737,12 @@ class IndexingService:
             # one complete file on this same indexing call.
             if intent.pending_paths:
                 await self._storage.delete_by_paths_batch(col_name, list(intent.pending_paths))
-            await self._reconcile_collection_vocab(col_name)
+            try:
+                await self._reconcile_collection_vocab(col_name)
+            except VocabularyMismatchError as exc:
+                # Only a rebuild helps, and the next use of the collection asks for it.
+                # Every other codebase waits for this recovery and must not fail with it.
+                logger.warning("Gave up on an interrupted write: %s", exc)
         elif not await self._safe_unregister_vocab(col_name):
             raise RuntimeError(
                 f"Could not recover missing collection {col_name}; vocabulary is unchanged"
@@ -955,9 +960,7 @@ class IndexingService:
         async with AsyncExitStack() as held:
             try:
                 await held.enter_async_context(
-                    self._admitted_lock(
-                        f"{CONSISTENCY_LOCK_NAME}_{scope}", shared=False, timeout=0
-                    )
+                    self._admitted_lock(f"{CONSISTENCY_LOCK_NAME}_{scope}", shared=False, timeout=0)
                 )
             except TimeoutError:
                 return result
@@ -1021,6 +1024,7 @@ class IndexingService:
         col_name: str,
         files: list[FileInfo],
         codebase_path: str,
+        retry_timeout: float | None = None,
     ) -> tuple[int, int, IndexingStats]:
         """
         Perform full indexing of codebase with memory-efficient batching.
@@ -1060,6 +1064,7 @@ class IndexingService:
                 added_tokens=batch_added,
                 removed_tokens=[],
                 net_doc_change=len(batch_added),
+                retry_timeout=retry_timeout,
             )
             total_chunks += chunk_count
             new_tokens += batch_new_tokens
@@ -1090,6 +1095,7 @@ class IndexingService:
         col_name: str,
         changes: ChangeSet,
         codebase_path: str,
+        retry_timeout: float | None = None,
     ) -> tuple[int, int, IndexingStats]:
         """Perform incremental indexing with memory-efficient batching."""
         start_time = time.time()
@@ -1188,6 +1194,7 @@ class IndexingService:
                 removed_tokens=batch_removed,
                 net_doc_change=len(batch_added) - len(batch_removed),
                 stale_paths=batch_stale,
+                retry_timeout=retry_timeout,
             )
             total_chunks += chunk_count
             new_tokens += batch_new_tokens
@@ -1316,6 +1323,7 @@ class IndexingService:
         removed_tokens: list[set[str]],
         net_doc_change: int,
         stale_paths: list[str] | None = None,
+        retry_timeout: float | None = None,
     ) -> tuple[int, int]:
         """
         Process a batch of prepared files: generate embeddings and upsert to Qdrant.
@@ -1333,6 +1341,7 @@ class IndexingService:
                 written, so that embedding -- by far the slowest and most
                 failure-prone step here -- cannot leave a file with neither its
                 old points nor its new ones.
+            retry_timeout: See ``index``.
 
         Returns:
             Tuple of chunks indexed and vocabulary tokens newly introduced
@@ -1344,7 +1353,9 @@ class IndexingService:
             batch_texts.extend(prepared.chunk_embedding_texts)
 
         # Generate embeddings for this batch
-        dense_embeddings = await self._embedder.embed_all(batch_texts, role="document")
+        dense_embeddings = await self._embedder.embed_all(
+            batch_texts, role="document", retry_timeout=retry_timeout
+        )
 
         # Dense inference is the slow and failure-prone step. It deliberately
         # finishes before the short global consistency window begins, so other
@@ -1464,12 +1475,10 @@ class IndexingService:
             return {}
 
         stored = await self._storage.get_stored_sparse_indices_by_paths(col_name, all_paths)
-        by_path: dict[str, list[set[str]]] = {}
-        for path, documents in stored.items():
-            by_path[path] = await self._token_sets_from_indices(
-                documents, source=f"Stored path {path!r}"
-            )
-        return by_path
+        return {
+            path: await self._token_sets_from_indices(documents, col_name)
+            for path, documents in stored.items()
+        }
 
     @staticmethod
     def _chunk_embedding_text(chunk: Chunk) -> str:

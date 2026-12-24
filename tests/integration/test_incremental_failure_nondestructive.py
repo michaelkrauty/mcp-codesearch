@@ -13,14 +13,13 @@ left those files with no points at all until a later run happened to succeed.
 from unittest.mock import AsyncMock
 
 import httpx
-import pytest
 
 from mcp_codesearch import singletons
 from mcp_codesearch.server import code_search
 from mcp_codesearch.settings import settings
 from mcp_codesearch.storage.qdrant import collection_name
 
-from .conftest import requires_full_stack
+from .conftest import error_contains, is_error_result, requires_full_stack
 
 
 async def _point_count(collection: str) -> int:
@@ -67,8 +66,8 @@ class TestIncrementalFailureIsNonDestructive:
             AsyncMock(side_effect=RuntimeError("injected embedding failure")),
         )
 
-        with pytest.raises(Exception, match="injected embedding failure"):
-            await code_search(query="main entry point", path=str(temp_codebase))
+        failed = await code_search(query="main entry point", path=str(temp_codebase))
+        assert is_error_result(failed) and error_contains(failed, "injected embedding failure")
 
         # The whole point: the previous points are untouched, so the index
         # answers exactly as it did before the failed run.
@@ -78,7 +77,7 @@ class TestIncrementalFailureIsNonDestructive:
         recovered = await code_search(
             query="marker_for_the_failed_run", path=str(temp_codebase)
         )
-        assert "error" not in recovered.lower()
+        assert "marker_for_the_failed_run" in recovered
         assert await _point_count(collection) > 0
 
     async def test_a_failed_run_does_not_compound_across_retries(
@@ -105,6 +104,6 @@ class TestIncrementalFailureIsNonDestructive:
         )
 
         for _ in range(3):
-            with pytest.raises(Exception, match="injected embedding failure"):
-                await code_search(query="main entry point", path=str(temp_codebase))
+            failed = await code_search(query="main entry point", path=str(temp_codebase))
+            assert is_error_result(failed) and error_contains(failed, "injected embedding failure")
             assert await _point_count(collection) == before
