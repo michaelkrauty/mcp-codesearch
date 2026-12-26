@@ -3,12 +3,14 @@
 from __future__ import annotations
 
 import logging
+import os
 from pathlib import Path
 from typing import Any
 
 from pydantic import BaseModel, computed_field
 
-from .discovery import FileInfo, read_specific_files, scan_file_metadata
+from .chunker import CHUNK_POLICIES
+from .discovery import EXTENSION_TO_LANGUAGE, FileInfo, read_specific_files, scan_file_metadata
 
 logger = logging.getLogger(__name__)
 
@@ -33,17 +35,16 @@ class ChangeSet(BaseModel):
 
 def detect_changes_fast(
     codebase_path: str | Path,
-    indexed_metadata: dict[str, dict[str, Any]],  # rel_path -> {"file_hash", "mtime", "size_bytes"}
+    indexed_metadata: dict[str, dict[str, Any]],
 ) -> ChangeSet:
     """
     Fast change detection using mtime+size first, then hash verification.
 
-    This is 80-90% faster than the naive approach for codebases with few changes,
-    as it only reads file content when mtime or size has changed.
+    Read existing files only when their stats or chunking policy have changed.
 
     Args:
         codebase_path: Root path of codebase
-        indexed_metadata: Map of path -> {"file_hash", "mtime", "size_bytes"}
+        indexed_metadata: Map of path -> file_hash, mtime, size_bytes and optional chunk_policy
 
     Returns:
         ChangeSet with added, modified, deleted files
@@ -72,6 +73,13 @@ def detect_changes_fast(
             # Definitely new
             new_paths.add(rel_path)
             continue
+        extension = os.path.splitext(rel_path)[1].lower()
+        policy = CHUNK_POLICIES.get(EXTENSION_TO_LANGUAGE.get(extension, ""))
+        if policy is not None and meta.get("chunk_policy") != policy:
+            # Neither unchanged stats nor an identical source hash proves that
+            # the file was indexed with the current chunk boundaries and names.
+            definitely_modified.add(rel_path)
+            continue
         indexed_mtime = meta.get("mtime", 0.0)
         size_change = abs(size - meta.get("size_bytes", 0))
 
@@ -86,7 +94,7 @@ def detect_changes_fast(
         if (
             mtime != indexed_mtime
             and size_change > _DEFINITELY_MODIFIED_SIZE_THRESHOLD
-            and Path(rel_path).suffix.lower() != ".ipynb"
+            and extension != ".ipynb"
         ):
             definitely_modified.add(rel_path)
         else:
@@ -107,15 +115,10 @@ def detect_changes_fast(
 
         if rel_path in new_paths:
             added.append(file_info)
-        elif rel_path in definitely_modified:
-            # Skip hash verification - mtime+size changes guarantee modification
+        elif rel_path in definitely_modified or file_info.content_hash != indexed_metadata[
+            rel_path
+        ].get("file_hash", ""):
             modified.append(file_info)
-        elif rel_path in potentially_modified:
-            # Verify with hash comparison
-            indexed_hash = indexed_metadata[rel_path].get("file_hash", "")
-            if file_info.content_hash != indexed_hash:
-                modified.append(file_info)
-            # else: mtime changed but content same (e.g., touch)
 
     # A previously-indexed file that is now unindexable yields no FileInfo above
     # even though the metadata scan still reports it (so it isn't in `deleted`).

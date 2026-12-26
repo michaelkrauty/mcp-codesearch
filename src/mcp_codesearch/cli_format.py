@@ -51,6 +51,13 @@ class Hit:
     def to_json(self) -> dict[str, Any]:
         return hit_fields(self.result, file=self.file, **self.extra)
 
+    @property
+    def relevance(self) -> str:
+        """Local scores cannot be compared across codebases in a global ranking."""
+        if "rank" in self.extra:
+            return f"rank {self.extra['rank']}"
+        return f"score {self.result.score:.2f}"
+
 
 def use_color(no_color_flag: bool, stream: TextIO) -> bool:
     """Color only on a terminal, and never with ``--no-color`` or ``NO_COLOR`` set."""
@@ -153,7 +160,7 @@ class Printer:
 
     def _text(self, hit: Hit) -> str:
         r = hit.result
-        score = self._paint(f"(score {r.score:.2f})", _DIM)
+        score = self._paint(f"({hit.relevance})", _DIM)
         if r.point_type == "file":
             size = f", {r.line_count} lines" if r.line_count is not None else ""
             path = self._paint(hit.display_path, _MAGENTA)
@@ -190,14 +197,14 @@ class Printer:
     def _markdown(hit: Hit) -> str:
         r = hit.result
         if r.point_type == "file":
-            lines = [f"### `{hit.display_path}` ({r.language}, score {r.score:.2f})"]
+            lines = [f"### `{hit.display_path}` ({r.language}, {hit.relevance})"]
             if r.summary:
                 lines.append(f"> {one_line(r.summary)[:SUMMARY_CHARS]}")
         else:
             span = f":{r.start_line}-{r.end_line}" if r.start_line is not None else ""
             lines = [
                 f"### `{hit.display_path}{span}` {r.chunk_type or 'chunk'} "
-                f"`{r.name or 'unnamed'}` (score {r.score:.2f})"
+                f"`{r.name or 'unnamed'}` ({hit.relevance})"
             ]
             if r.content:
                 lines.append(code_fence(r.content.rstrip(), r.language))

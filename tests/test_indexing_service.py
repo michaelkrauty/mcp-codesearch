@@ -124,14 +124,14 @@ class TestPrepareFilesFaultIsolation:
         bad = _make_file("bad.py", "def b():\n    pass\n")
         good2 = _make_file("good2.py", "def c():\n    pass\n")
 
-        real_chunk_file = idx_svc.chunk_file
+        real_chunk_file = idx_svc.chunk_file_with_policy
 
         def failing_chunk_file(content, language):
             if content == bad.content:
                 raise RecursionError("simulated pathological file")
             return real_chunk_file(content, language)
 
-        monkeypatch.setattr(idx_svc, "chunk_file", failing_chunk_file)
+        monkeypatch.setattr(idx_svc, "chunk_file_with_policy", failing_chunk_file)
 
         with pytest.raises(ValueError, match="Failed to prepare bad.py") as error:
             service._prepare_files([good1, bad, good2])

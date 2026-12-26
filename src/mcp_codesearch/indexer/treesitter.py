@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import logging
 import threading
+from collections.abc import Iterator
+from itertools import pairwise
 from typing import Any
 
 import tree_sitter_language_pack
@@ -51,7 +53,7 @@ LANGUAGE_MAP = {
     "swift": "swift",
     "kotlin": "kotlin",
     "scala": "scala",
-    "csharp": "c_sharp",
+    "csharp": "csharp",
     "bash": "bash",
     "html": "html",
     "css": "css",
@@ -60,6 +62,28 @@ LANGUAGE_MAP = {
     "json": "json",
     "yaml": "yaml",
     "toml": "toml",
+}
+
+# Match exact grammar names before the generic substring rules. Both constructor
+# and destructor contain "struct", and records have a class-like declaration list.
+_CSHARP_TYPES = {
+    "class_declaration": "class",
+    "record_declaration": "class",
+    "interface_declaration": "interface",
+    "struct_declaration": "struct",
+    "enum_declaration": "enum",
+    "delegate_declaration": "type",
+    "method_declaration": "function",
+    "local_function_statement": "function",
+    "constructor_declaration": "function",
+    "destructor_declaration": "function",
+    "operator_declaration": "function",
+    "conversion_operator_declaration": "function",
+    "indexer_declaration": "indexer",
+    "property_declaration": "property",
+    "field_declaration": "field",
+    "event_declaration": "event",
+    "event_field_declaration": "event",
 }
 
 # Node types that represent top-level definitions
@@ -94,7 +118,7 @@ DEFINITION_TYPES = {
     "swift": ["function_declaration", "class_declaration", "struct_declaration"],
     "kotlin": ["function_declaration", "class_declaration"],
     "scala": ["function_definition", "class_definition", "object_definition"],
-    "csharp": ["method_declaration", "class_declaration", "interface_declaration"],
+    "csharp": list(_CSHARP_TYPES),
     # SQL: CREATE statements for schemas
     "sql": [
         "create_table_statement",
@@ -210,8 +234,55 @@ def _get_node_name(node: Any, source: bytes) -> str | None:
     return None
 
 
+def _csharp_name(node: Any, source: bytes) -> str | None:
+    """Name special members without mistaking an identifier return type for a name."""
+    if node.type == "indexer_declaration":
+        return "this[]"
+    if node.type in ("operator_declaration", "conversion_operator_declaration"):
+        field = "operator" if node.type == "operator_declaration" else "type"
+        target = node.child_by_field_name(field)
+        words = [
+            child.type
+            for child in node.children
+            if child.type in ("implicit", "explicit", "operator", "checked")
+        ]
+        if target is not None:
+            words.append(source[target.start_byte : target.end_byte].decode())
+        return " ".join(words)
+    name = _get_node_name(node, source)
+    return f"~{name}" if name and node.type == "destructor_declaration" else name
+
+
+def _csharp_fields(node: Any, source: bytes, context: str | None) -> Iterator[Chunk]:
+    """Partition a field or event declaration once, even for many initializers."""
+    variables = [
+        variable
+        for declaration in node.named_children
+        if declaration.type == "variable_declaration"
+        for variable in declaration.named_children
+        if variable.type == "variable_declarator"
+    ]
+    start, line = node.start_byte, node.start_point.row + 1
+    for variable, following in pairwise([*variables, None]):
+        end = following.start_byte if following else node.end_byte
+        text = source[start:end].decode()
+        yield Chunk(
+            content=text,
+            chunk_type=_CSHARP_TYPES[node.type],
+            name=_get_node_name(variable, source),
+            start_line=line,
+            end_line=line + text.count("\n") - int(text.endswith("\n")),
+            context=context,
+            start_byte=start,
+            end_byte=end,
+        )
+        start, line = end, line + text.count("\n")
+
+
 def _node_to_chunk_type(node_type: str) -> str:  # noqa: PLR0911
     """Map tree-sitter node type to our chunk type."""
+    if node_type in _CSHARP_TYPES:
+        return _CSHARP_TYPES[node_type]
     if "function" in node_type or "method" in node_type:
         return "function"
     if "class" in node_type:
@@ -251,7 +322,8 @@ def _get_cached_parser(ts_language: str) -> Any | None:
             # OSError: library loading failed
             # RuntimeError: parser initialization failed
             logger.debug(f"Cannot create tree-sitter parser for {ts_language}: {e}")
-            _parser_cache[ts_language] = None
+            # A later indexing pass may be able to load the grammar.
+            return None
 
         return _parser_cache[ts_language]
 
@@ -318,14 +390,20 @@ def _generate_class_overview(node: Any, source: bytes, name: str | None, languag
             def method1(self, args): ...
             def method2(self, args): ...
     """
-    parts = []
 
-    # Get class declaration line
-    class_line = source[node.start_byte : node.end_byte].decode("utf-8", errors="ignore")
-    # Extract just the first line (class definition)
-    lines = class_line.split("\n")
-    first_line = lines[0].rstrip() if lines else ""
-    parts.append(first_line)
+    def signature(definition: Any) -> str:
+        # C# attributes can precede a signature on their own lines, and a
+        # method's entire body can share a line with its signature.
+        if language == "csharp":
+            body = definition.child_by_field_name("body")
+            end = body.start_byte if body else definition.end_byte
+        else:
+            end = source.find(b"\n", definition.start_byte, definition.end_byte)
+            if end == -1:
+                end = definition.end_byte
+        return source[definition.start_byte : end].decode().rstrip()
+
+    parts = [signature(node)]
 
     # Try to extract docstring
     docstring = _extract_docstring(source, node, language)
@@ -336,26 +414,17 @@ def _generate_class_overview(node: Any, source: bytes, name: str | None, languag
     # Extract method signatures
     method_sigs = []
     for child in node.children:
-        if child.type in ("block", "class_body", "body"):
-            for stmt in child.children:
-                # Look for function definitions
-                if "function" in stmt.type or "method" in stmt.type:
-                    raw = source[stmt.start_byte : stmt.end_byte]
-                    method_text = raw.decode("utf-8", errors="ignore")
-                    # Extract first line (signature)
-                    method_lines = method_text.split("\n")
-                    sig_line = method_lines[0].rstrip() if method_lines else ""
-                    method_sigs.append(f"    {sig_line.strip()} ...")
-                # Handle decorated methods
-                elif stmt.type == "decorated_definition":
-                    for dec_child in stmt.children:
-                        if "function" in dec_child.type or "method" in dec_child.type:
-                            raw = source[dec_child.start_byte : dec_child.end_byte]
-                            method_text = raw.decode("utf-8", errors="ignore")
-                            dec_lines = method_text.split("\n")
-                            sig_line = dec_lines[0].rstrip() if dec_lines else ""
-                            method_sigs.append(f"    {sig_line.strip()} ...")
-                            break
+        if child.type in ("block", "class_body", "body") or (
+            language == "csharp" and child.type == "declaration_list"
+        ):
+            for stmt in child.named_children:
+                member = (
+                    stmt.child_by_field_name("definition")
+                    if stmt.type == "decorated_definition"
+                    else stmt
+                )
+                if member and _node_to_chunk_type(member.type) == "function":
+                    method_sigs.append(f"    {signature(member).strip()} ...")
 
     if method_sigs:
         parts.append("")
@@ -369,23 +438,19 @@ def _generate_class_overview(node: Any, source: bytes, name: str | None, languag
 
 
 def chunk_with_treesitter(content: str, language: str) -> list[Chunk]:
-    """
-    Chunk code using tree-sitter AST parsing.
+    """Extract definitions, returning an empty list if the parser is unavailable."""
+    return try_chunk_with_treesitter(content, language) or []
 
-    Args:
-        content: Source code content
-        language: Language identifier (our naming)
 
-    Returns:
-        List of Chunk objects
-    """
+def try_chunk_with_treesitter(content: str, language: str) -> list[Chunk] | None:
+    """Distinguish a failed parser load (None) from a file without definitions ([])."""
     ts_language = LANGUAGE_MAP.get(language)
     if not ts_language:
         return []
 
     parser = _get_cached_parser(ts_language)
     if parser is None:
-        return []
+        return None
 
     source = content.encode("utf-8")
     # tree-sitter Parser instances are stateful and not safe to drive from two
@@ -415,9 +480,10 @@ def chunk_with_treesitter(content: str, language: str) -> list[Chunk]:
                 stack.append((child, context_parts))
             continue
 
-        text = source[node.start_byte : node.end_byte].decode("utf-8", errors="ignore")
-        name = _get_node_name(node, source)
-
+        full_context = _build_context_path(context_parts)
+        if language == "csharp" and node.type in ("field_declaration", "event_field_declaration"):
+            chunks.extend(_csharp_fields(node, source, full_context))
+            continue
         # Handle decorated definitions (Python). The wrapper node carries the
         # decorators, but the type and container decisions, the overview
         # generation, and the child traversal must run on the inner definition
@@ -427,17 +493,20 @@ def chunk_with_treesitter(content: str, language: str) -> list[Chunk]:
         # line range stay on the outer node so the decorators remain part of it.
         type_node = node
         if node.type == "decorated_definition":
-            for child in node.children:
-                if child.type in definition_types:
-                    name = _get_node_name(child, source)
-                    type_node = child
-                    break
+            type_node = node.child_by_field_name("definition") or node
 
+        name = (
+            _csharp_name(node, source)
+            if language == "csharp"
+            else _get_node_name(type_node, source)
+        )
         chunk_type = _node_to_chunk_type(type_node.type)
-        full_context = _build_context_path(context_parts)
-
-        is_container = (
-            "class" in type_node.type or "struct" in type_node.type or "impl" in type_node.type
+        if type_node.type == "record_declaration" and any(
+            child.type == "struct" for child in type_node.children
+        ):
+            chunk_type = "struct"
+        is_container = chunk_type in ("class", "struct", "impl") or (
+            language == "csharp" and chunk_type == "interface"
         )
         lines = node.end_point[0] - node.start_point[0] + 1
 
@@ -468,7 +537,7 @@ def chunk_with_treesitter(content: str, language: str) -> list[Chunk]:
         else:
             chunks.append(
                 Chunk(
-                    content=text,
+                    content=source[node.start_byte : node.end_byte].decode(),
                     chunk_type=chunk_type,
                     name=name,
                     start_line=node.start_point[0] + 1,
@@ -479,9 +548,9 @@ def chunk_with_treesitter(content: str, language: str) -> list[Chunk]:
                 )
             )
 
-        if is_container:
-            type_prefix = "class" if "class" in type_node.type else chunk_type
-            new_context = context_parts + [f"{type_prefix}:{name}"] if name else context_parts
+        # C# methods and accessors can contain further local function declarations.
+        if is_container or language == "csharp":
+            new_context = context_parts + [f"{chunk_type}:{name}"] if name else context_parts
             for child in reversed(type_node.children):
                 stack.append((child, new_context))
 

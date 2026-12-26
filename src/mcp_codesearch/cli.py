@@ -77,7 +77,7 @@ Handler = Callable[[argparse.Namespace, "Printer"], Awaitable[int]]
 
 def _is_option(arg: str) -> bool:
     """Whether ``arg`` is an option, and not ``-`` or query syntax that looks like one."""
-    is_query = arg.startswith(_EXCLUDE_TOKEN) and len(arg) > len(_EXCLUDE_TOKEN)
+    is_query = arg.lower().startswith(_EXCLUDE_TOKEN)
     return arg.startswith("-") and arg != "-" and not is_query
 
 

@@ -282,6 +282,24 @@ def expand_synonyms(
     return "".join(result_parts)
 
 
+def quoted_phrase(query: str) -> str | None:
+    """Remove just the outer quotes of a whole-query literal."""
+    text = query.strip()
+    return text[1:-1] if text.startswith('"') and text.endswith('"') else None
+
+
+# C# indexes the full operator name, including checked and conversion targets.
+# Consume only complete tokens so calls and qualified code stay literal.
+_FUNCTION_FILTER = re.compile(
+    r"(?<!\S)(?:function|fn|def|method):("
+    r"operator\s+(?:checked\s+)?(?:true|false|\+\+|--|<<|>>>?|==|!=|[<>]=?|[+\-*/%&|^!~])"
+    r"|(?:implicit|explicit)\s+operator\s+(?:checked\s+)?@?\w[\w.<>,?\[\]@]*"
+    r"|~?@?\w+"
+    r")(?!\S)",
+    re.I,
+)
+
+
 def parse_query(query: str) -> ParsedQuery:
     """
     Parse structured search syntax from query.
@@ -297,35 +315,39 @@ def parse_query(query: str) -> ParsedQuery:
            -> ParsedQuery(text="error handling", function_name="processData")
     """
     result = ParsedQuery(text=query)
+    if quoted_phrase(query) is not None:
+        return result
     remaining = query
 
+    # Operators start a token. A word boundary alone also matches inside code
+    # such as std::path::Path, and a double colon is not a filter separator.
     # function:name or fn:name or def:name or method:name
-    match = re.search(r'\b(?:function|fn|def|method):(\w+)', remaining, re.I)
+    match = _FUNCTION_FILTER.search(remaining)
     if match:
-        result.function_name = match.group(1)
+        result.function_name = " ".join(match.group(1).split())
         result.chunk_type = "function"
         remaining = remaining[:match.start()] + remaining[match.end():]
 
     # class:name or cls:name or type:name or struct:name (for Rust)
-    match = re.search(r'\b(?:class|cls|type|struct):(\w+)', remaining, re.I)
+    match = re.search(r'(?<!\S)(?:class|cls|type|struct):(@?\w+)(?!\S)', remaining, re.I)
     if match:
         result.class_name = match.group(1)
         result.chunk_type = "class"  # Treat struct as class for filtering purposes
         remaining = remaining[:match.start()] + remaining[match.end():]
 
     # file:pattern
-    match = re.search(r'\bfile:(\S+)', remaining, re.I)
+    match = re.search(r'(?<!\S)file:(?!:)(\S+)', remaining, re.I)
     if match:
         result.file_pattern = match.group(1)
         remaining = remaining[:match.start()] + remaining[match.end():]
 
-    # -path:exclude (can have multiple) - MUST be processed before path: to avoid conflicts
-    for match in re.finditer(r'-path:(\S+)', remaining, re.I):
-        result.exclude_paths.append(match.group(1))
-    remaining = re.sub(r'-path:\S+', '', remaining, flags=re.I)
+    # -path:exclude (can have multiple)
+    exclusion = re.compile(r'(?<!\S)-path:(\S+)', re.I)
+    result.exclude_paths = exclusion.findall(remaining)
+    remaining = exclusion.sub('', remaining)
 
-    # path:part (after -path: to avoid matching inside -path:xxx)
-    match = re.search(r'\bpath:(\S+)', remaining, re.I)
+    # path:part
+    match = re.search(r'(?<!\S)path:(?!:)(\S+)', remaining, re.I)
     if match:
         result.path_prefix = match.group(1)
         remaining = remaining[:match.start()] + remaining[match.end():]
@@ -336,7 +358,7 @@ def parse_query(query: str) -> ParsedQuery:
     # to function. Recognizing them here also strips the token from the
     # embedded query text instead of leaking it into the semantic search.
     match = re.search(
-        r'\bscope:(function|class|method|test|impl|struct|enum|interface|type|module)\b',
+        r'(?<!\S)scope:(function|class|method|test|impl|struct|enum|interface|type|module)\b',
         remaining,
         re.I,
     )

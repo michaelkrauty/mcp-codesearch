@@ -12,6 +12,7 @@ from mcp_codesearch.ops.models import MultiSearchOpResult, OpError
 from mcp_codesearch.ops.reports import hit_fields, multiple_hits
 from mcp_codesearch.tools._errors import tool_error_handler
 from mcp_codesearch.tools._format import (
+    TRUNCATED,
     OutputFormat,
     format_results,
     notes_for,
@@ -128,6 +129,8 @@ def _render_multiple(found: MultiSearchOpResult, output_format: OutputFormat) ->
             skipped=[{"path": source, "error": message} for source, message in failed],
         )
     notes += [f"skipped {source}: {message}" for source, message in failed]
+    if found.truncated:
+        notes.append(TRUNCATED)
     body = format_results(
         [h.result for h in found.hits], output_format, sources=[h.source for h in found.hits]
     )

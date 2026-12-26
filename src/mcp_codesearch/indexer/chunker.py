@@ -3,11 +3,18 @@
 from __future__ import annotations
 
 import re
+from collections.abc import Iterable, Iterator
+from itertools import pairwise
 
 from mcp_codesearch.settings import settings
 
-from .treesitter import Chunk, chunk_with_treesitter
-from .treesitter import is_supported as treesitter_supported
+from .treesitter import Chunk, try_chunk_with_treesitter
+
+# File-local policies, independent of the collection's embedding identity.
+# An absent marker remains current for languages not listed here.
+CHUNK_POLICIES = {"markdown": "markdown-sections-v1", "csharp": "csharp-ast-v1"}
+
+_FENCE_OPEN = re.compile(r"(?: {0,3}|( {0,3}(?:[-+*]|[0-9]{1,9}[.)])[ \t]{1,4}))(`{3,}|~{3,})(.*)")
 
 
 def build_chunk_vocabulary_text(content: str, imports: list[str] | None) -> str:
@@ -17,75 +24,86 @@ def build_chunk_vocabulary_text(content: str, imports: list[str] | None) -> str:
     return content
 
 
+def _markdown_headings(content: str) -> Iterator[tuple[int, str | None]]:
+    """Yield zero-based ATX heading lines and their paths, outside code fences."""
+    path: list[tuple[int, str]] = []
+    fence = ""
+    list_indent = ""
+    first_content = None
+    for index, raw in enumerate(content.removeprefix("\ufeff").split("\n")):
+        line = raw.rstrip(" \t\r")
+        if not line:
+            continue
+        if first_content is None:
+            first_content = index
+        if fence:
+            # Measure closing indentation relative to the enclosing list item.
+            body = line.expandtabs(4) if list_indent else line
+            if body.startswith(list_indent):
+                close = re.fullmatch(r" {0,3}(`{3,}|~{3,})", body[len(list_indent) :])
+                if close and close[1].startswith(fence):
+                    fence = ""
+                continue
+            # Leaving the list item also ends an unclosed fence.
+            fence = ""
+        if marker := _FENCE_OPEN.match(line):
+            prefix, run, info = marker.groups()
+            if run[0] == "~" or "`" not in info:
+                fence = run
+                list_indent = " " * len((prefix or "").expandtabs(4))
+            continue
+        if not (heading := re.match(r" {0,3}(#{1,6})(?=[ \t]|$)(.*)", line)):
+            continue
+        level = len(heading[1])
+        title = re.sub(r"(?<=[ \t])#+$", "", heading[2]).strip(" \t")
+        while path and path[-1][0] >= level:
+            path.pop()
+        if title:
+            # Cap each of the six possible levels before copying it into every
+            # descendant's name. The full title remains in the source span.
+            path.append((level, title[:80]))
+        # Include leading blank lines rather than embedding an empty preamble.
+        start = 0 if index == first_content else index
+        yield start, " > ".join(name for _, name in path) or None
+
+
 def _chunk_fixed_size(
     content: str,
     chunk_size: int = 500,
     overlap: int = 25,
+    *,
+    headings: Iterable[tuple[int, str | None]] = (),
 ) -> list[Chunk]:
-    """
-    Fallback: chunk by lines with overlap.
-
-    Used when tree-sitter can't extract meaningful definitions (e.g., config files).
-
-    Args:
-        content: File content to chunk
-        chunk_size: Maximum lines per chunk
-        overlap: Lines of overlap between adjacent chunks
-
-    Raises:
-        ValueError: If overlap >= chunk_size (would cause infinite loop)
-    """
+    """Split by lines with overlap, restarting the window at each heading."""
     if overlap >= chunk_size:
         raise ValueError(f"overlap ({overlap}) must be less than chunk_size ({chunk_size})")
 
-    lines = content.split("\n")
-    offsets = [0]
-    for line in lines:
-        offsets.append(offsets[-1] + len(line.encode("utf-8")) + 1)
+    # Keep the line terminators in the source spans, including at zero overlap.
+    source = content.encode("utf-8")
+    offsets = [0, *(m.end() for m in re.finditer(b"\n", source))]
+    if not source or offsets[-1] != len(source):
+        offsets.append(len(source))
+    sections: dict[int, str | None] = {0: None}  # Preamble or headingless file
+    sections.update(headings)
+    sections[len(offsets) - 1] = None
     chunks = []
-
-    if len(lines) <= chunk_size:
-        # Single chunk for small files
-        return [
-            Chunk(
-                content=content,
-                chunk_type="block",
-                name=None,
-                start_line=1,
-                end_line=len(lines),
-                context=None,
-                start_byte=0,
-                end_byte=len(content.encode("utf-8")),
+    for (first, name), (stop, _) in pairwise(sections.items()):
+        for start in range(first, stop, chunk_size - max(0, overlap)):
+            end = min(start + chunk_size, stop)
+            chunks.append(
+                Chunk(
+                    content=source[offsets[start] : offsets[end]].decode("utf-8"),
+                    chunk_type="section" if name else "block",
+                    name=name,
+                    start_line=start + 1,
+                    end_line=end,
+                    context=None,
+                    start_byte=offsets[start],
+                    end_byte=offsets[end],
+                )
             )
-        ]
-
-    start = 0
-    while start < len(lines):
-        end = min(start + chunk_size, len(lines))
-        chunk_lines = lines[start:end]
-        chunk_content = "\n".join(chunk_lines)
-
-        chunks.append(
-            Chunk(
-                content=chunk_content,
-                chunk_type="block",
-                name=None,
-                start_line=start + 1,  # 1-indexed
-                end_line=end,
-                context=None,
-                start_byte=offsets[start],
-                end_byte=offsets[end] - 1,
-            )
-        )
-
-        # Break when we've processed all content
-        if end >= len(lines):
-            break
-
-        # Ensure we always make forward progress (at least 1 line)
-        # This prevents infinite loops when overlap >= chunk_size
-        step = max(1, chunk_size - overlap)
-        start += step
+            if end == stop:
+                break
 
     return chunks
 
@@ -93,12 +111,7 @@ def _chunk_fixed_size(
 def _merge_small_chunks(
     chunks: list[Chunk], min_lines: int = 10, source: bytes | None = None
 ) -> list[Chunk]:
-    """Merge adjacent small FALLBACK chunks only.
-
-    Only merges "block" type chunks (from line-based fallback chunking).
-    AST-extracted chunks (functions, classes, etc.) are never merged,
-    as each represents a semantically meaningful code unit.
-    """
+    """Merge small blocks or introductory sections without losing distinct names."""
     if len(chunks) <= 1:
         return chunks
 
@@ -114,15 +127,19 @@ def _merge_small_chunks(
 
         current_lines = current.end_line - current.start_line + 1
 
-        # Only merge fallback "block" chunks, never AST-extracted chunks
-        # This preserves individual functions, methods, classes as separate searchable units
-        is_both_blocks = current.chunk_type == "block" and chunk.chunk_type == "block"
-
-        # Merge if both are small fallback blocks and adjacent
+        # A tiny parent and its first subsection share the child's full path.
+        # Siblings have distinct names, as do AST definitions. Keep those separate.
+        nested = (
+            current.chunk_type == chunk.chunk_type == "section"
+            and current.name is not None
+            and chunk.name is not None
+            and chunk.name.startswith(current.name + " > ")
+        )
         if (
-            is_both_blocks
+            (nested or current.chunk_type == chunk.chunk_type == "block")
             and current_lines < min_lines
             and chunk_lines < min_lines
+            and chunk.end_line - current.start_line < settings.chunk_max_lines
             and chunk.start_line <= current.end_line + 2  # Adjacent or 1 line gap
         ):
             # Merge into current (preserve original chunk type)
@@ -133,7 +150,7 @@ def _merge_small_chunks(
                     else current.content + "\n" + chunk.content
                 ),
                 chunk_type=current.chunk_type,
-                name=current.name,
+                name=chunk.name if nested else current.name,
                 start_line=current.start_line,
                 end_line=chunk.end_line,
                 context=current.context,
@@ -151,38 +168,23 @@ def _merge_small_chunks(
 
 
 def chunk_file(content: str, language: str) -> list[Chunk]:
-    """
-    Chunk a file using appropriate strategy.
+    """Split source into searchable chunks, falling back to fixed-size windows."""
+    return chunk_file_with_policy(content, language)[0]
 
-    1. Try tree-sitter AST-based chunking
-    2. Fall back to fixed-size line-based chunking
-    3. Attach file-level imports to all chunks for better semantic matching
 
-    Args:
-        content: File content
-        language: Language identifier
-
-    Returns:
-        List of Chunk objects
-    """
-    chunks = []
-
-    # Try tree-sitter first
-    if treesitter_supported(language):
-        chunks = chunk_with_treesitter(content, language)
-
-    # If tree-sitter found nothing useful, use fallback
-    if not chunks:
-        chunks = _chunk_fixed_size(
-            content,
-            chunk_size=settings.chunk_max_lines,
-            overlap=settings.chunk_overlap_lines,
-        )
-
-    # Merge small chunks
+def chunk_file_with_policy(content: str, language: str) -> tuple[list[Chunk], str | None]:
+    """Return the policy actually applied, leaving parser failures eligible for retry."""
+    definitions = try_chunk_with_treesitter(content, language)
+    chunks = definitions or _chunk_fixed_size(
+        content,
+        chunk_size=settings.chunk_max_lines,
+        overlap=settings.chunk_overlap_lines,
+        headings=_markdown_headings(content) if language == "markdown" else (),
+    )
     source = content.encode("utf-8")
     chunks = _merge_small_chunks(chunks, min_lines=settings.chunk_min_lines, source=source)
-    chunks = _cover_source_gaps(source, chunks)
+    if definitions:
+        chunks = _cover_source_gaps(source, chunks)
 
     # Extract file-level imports and attach to all chunks
     imports = _extract_imports(content, language)
@@ -190,65 +192,68 @@ def chunk_file(content: str, language: str) -> list[Chunk]:
         for chunk in chunks:
             chunk.imports = imports
 
-    return chunks
+    return chunks, CHUNK_POLICIES.get(language) if definitions is not None else None
+
+
+def _gap_metadata(container: Chunk | None, start: int) -> tuple[str, str | None, str | None]:
+    """Only the gap containing a split container's header declares the symbol."""
+    if container is None:
+        return "block", None, None
+    kind = container.source_chunk_type or "class"
+    if start == container.start_byte:
+        return kind, container.name, container.context
+    context = container.context
+    if container.name:
+        part = f"{kind}:{container.name}"
+        context = f"{context}.{part}" if context else part
+    return "block", None, context
 
 
 def _cover_source_gaps(source: bytes, chunks: list[Chunk]) -> list[Chunk]:
-    """Index every source byte, including statements outside AST definitions."""
-    spans = sorted(
-        (chunk.start_byte, chunk.end_byte)
-        for chunk in chunks
-        if chunk.source_coverage and chunk.start_byte is not None and chunk.end_byte is not None
-    )
-    covered = 0
-    gaps = []
-    containers = [
-        chunk
-        for chunk in chunks
-        if not chunk.source_coverage and chunk.start_byte is not None and chunk.end_byte is not None
-    ]
-    for start, end in [*spans, (len(source), len(source))]:
-        if start > covered:
-            boundaries = sorted(
-                {
-                    covered,
-                    start,
-                    *(
-                        offset
-                        for chunk in containers
-                        for offset in (chunk.start_byte, chunk.end_byte)
-                        if offset is not None and covered < offset < start
-                    ),
-                }
-            )
-            for gap_start, gap_end in zip(boundaries, boundaries[1:], strict=False):
-                container = min(
-                    (
-                        chunk
-                        for chunk in containers
-                        if chunk.start_byte is not None
-                        and chunk.end_byte is not None
-                        and chunk.start_byte <= gap_start
-                        and chunk.end_byte >= gap_end
-                    ),
-                    key=lambda chunk: (chunk.end_byte or 0) - (chunk.start_byte or 0),
-                    default=None,
+    """Cover the union's gaps, retaining the innermost split container's context."""
+    # Walk the source once. A class can have thousands of members, so neither
+    # recount the file prefix nor search all containers for every separator.
+    boundaries: dict[int, list[Chunk]] = {0: [], len(source): []}
+    for chunk in chunks:
+        if chunk.start_byte is not None and chunk.end_byte is not None:
+            boundaries.setdefault(chunk.start_byte, []).append(chunk)
+            boundaries.setdefault(chunk.end_byte, [])
+
+    containers: list[Chunk] = []
+    previous: Chunk | None = None
+    gaps: list[Chunk] = []
+    line = 1
+    for start, end in pairwise(sorted(boundaries)):
+        while containers and (containers[-1].end_byte or 0) <= start:
+            containers.pop()
+        for chunk in boundaries[start]:
+            if not chunk.source_coverage:
+                containers.append(chunk)
+            elif previous is None or (chunk.end_byte or 0) > (previous.end_byte or 0):
+                previous = chunk
+
+        next_line = line + source.count(b"\n", start, end)
+        if previous is None or (previous.end_byte or 0) <= start:
+            text = source[start:end].decode()
+            if previous and text.isspace():
+                # Do not embed a separate whitespace-only hit for every member.
+                previous.content += text
+                previous.end_byte = end
+                previous.end_line = next_line - int(text.rstrip(" \t").endswith("\n"))
+            else:
+                kind, name, context = _gap_metadata(containers[-1] if containers else None, start)
+                previous = Chunk(
+                    content=text,
+                    chunk_type=kind,
+                    name=name,
+                    start_line=line,
+                    end_line=next_line - int(text.endswith("\n")),
+                    context=context,
+                    start_byte=start,
+                    end_byte=end,
                 )
-                gaps.append(
-                    Chunk(
-                        content=source[gap_start:gap_end].decode("utf-8"),
-                        chunk_type=(container.source_chunk_type or "class")
-                        if container
-                        else "block",
-                        name=container.name if container else None,
-                        start_line=source[:gap_start].count(b"\n") + 1,
-                        end_line=source[:gap_end].count(b"\n") + 1,
-                        context=container.context if container else None,
-                        start_byte=gap_start,
-                        end_byte=gap_end,
-                    )
-                )
-        covered = max(covered, end)
+                gaps.append(previous)
+        line = next_line
     return sorted([*chunks, *gaps], key=lambda chunk: (chunk.start_byte or 0, chunk.end_byte or 0))
 
 
@@ -424,9 +429,11 @@ def generate_file_summary(content: str, chunks: list[Chunk], language: str) -> s
             definition = f"{type_abbrev}:{chunk.name}"
             if definition not in definitions:
                 definitions.append(definition)
+                if len(definitions) == 15:
+                    break
 
     if definitions:
-        parts.append(f"Defines: {', '.join(definitions[:15])}")
+        parts.append(f"Defines: {', '.join(definitions)}")
 
     # 4. Build summary
     if parts:

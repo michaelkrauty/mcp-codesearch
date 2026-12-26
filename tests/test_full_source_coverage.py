@@ -20,7 +20,8 @@ from vector_core.embeddings.client import (
 )
 
 from mcp_codesearch.indexer import discovery as discovery_module
-from mcp_codesearch.indexer.chunker import chunk_file
+from mcp_codesearch.indexer import treesitter
+from mcp_codesearch.indexer.chunker import CHUNK_POLICIES, chunk_file, chunk_file_with_policy
 from mcp_codesearch.indexer.discovery import discover_files
 from mcp_codesearch.indexer.journal import IndexIntentStore
 from mcp_codesearch.indexer.treesitter import Chunk
@@ -183,6 +184,61 @@ def test_chunker_covers_every_source_byte(source, language):
         assert attribute.name == "Registry" and attribute.chunk_type == "class"
 
 
+def test_csharp_top_level_and_split_record_preserve_source_without_duplicate_bodies():
+    source = (
+        'using System;\r\napp.MapGet("/", () => "café");\r\n'
+        "void Start() => app.Run();\r\n"
+        "[Serializable]\r\npublic record Registry(int Id) {\r\n"
+        + "".join(f"    private int field{i} = {i};\r\n" for i in range(70))
+        + "    // comment outside declarations\r\n"
+        "    public string Value { get; set; }\r\n"
+        "    public Result Lookup() => FindValue();\r\n"
+        "}\r\n// trailing comment\r\n"
+    )
+    chunks = chunk_file(source, "csharp")
+    assert_complete_source(source, chunks)
+    real = [c for c in chunks if c.source_coverage]
+    assert "".join(c.content for c in real) == source
+    assert all(c.content.strip() for c in real)
+    assert "app.MapGet" in real[0].content and real[0].chunk_type == "block"
+    assert any(c.name == "Start" and c.chunk_type == "function" for c in real)
+    assert [c.name for c in real if c.chunk_type == "field"] == [f"field{i}" for i in range(70)]
+    assert any(c.name == "Value" and c.context == "class:Registry" for c in real)
+    (overview,) = [c for c in chunks if not c.source_coverage]
+    assert overview.name == "Registry" and "Lookup()" in overview.content
+    assert "FindValue" not in overview.content
+
+
+async def test_split_class_gaps_keep_context_without_matching_class_search(offline_index, tmp_path):
+    make, client = offline_index
+    source = (
+        "class Other {\n"
+        + "".join(f"    /// Method {i}\n    void Run{i}() {{}}\n" for i in range(30))
+        + "}\n"
+    )
+    root = tmp_path / "repo"
+    root.mkdir()
+    (root / "Other.cs").write_text(source)
+    service = make()
+    await service.index(str(root))
+    results = await search_codebase(
+        "class:Other",
+        root,
+        service._storage,
+        service._embedder,
+        service._global_vocab,
+        mode="chunk",
+    )
+    assert results and all("class Other" in hit.content for hit in results)
+    stored = await snapshot(client, service._storage.collection_name(str(root)))
+    chunks = [Chunk(**p) for p, _ in stored.values() if p.get("type") == "chunk"]
+    assert_complete_source(source, chunks)
+    gaps = [
+        c for c in chunks if c.source_coverage and c.start_line > 1 and c.chunk_type != "function"
+    ]
+    assert {(c.chunk_type, c.name, c.context) for c in gaps} == {("block", None, "class:Other")}
+
+
 @pytest.mark.parametrize(("source", "language"), SOURCES)
 async def test_prepare_partitions_all_oversized_source_without_losing_content(
     source, language, offline_index, tmp_path
@@ -326,6 +382,125 @@ async def assert_vocabulary_matches_points(service, client, collection):
     registered = service._global_vocab._get_doc_freq()
     assert all(count >= 0 for count in registered.values())
     assert {token: count for token, count in registered.items() if count} == dict(frequencies)
+
+
+async def test_unavailable_csharp_parser_does_not_mark_fallback_as_current(
+    offline_index, tmp_path, monkeypatch
+):
+    make, client = offline_index
+    root = tmp_path / "repo"
+    root.mkdir()
+    source = "class Data { public int Read() => 42; }\n"
+    (root / "Data.cs").write_text(source)
+    service = make()
+    monkeypatch.setattr(treesitter, "_parser_cache", {})
+    with monkeypatch.context() as broken:
+        broken.setattr(
+            treesitter.tree_sitter_language_pack, "get_parser", MagicMock(side_effect=OSError)
+        )
+        await service.index(str(root))
+    collection = service._storage.collection_name(str(root))
+    before = await snapshot(client, collection)
+    fallback = [Chunk(**p) for p, _ in before.values() if p.get("type") == "chunk"]
+    assert_complete_source(source, fallback)
+    assert all(c.chunk_type == "block" for c in fallback)
+    metadata = await service._storage.get_indexed_files_metadata(collection)
+    assert metadata["Data.cs"]["chunk_policy"] != CHUNK_POLICIES["csharp"]
+
+    # A successful parse with no definitions also produces a block, but is current.
+    (root / "Program.cs").write_text("System.Console.WriteLine(42);\n")
+    restored = make()
+    files, _, stats = await restored.index(str(root))
+    assert files == 2 and stats.files_modified == stats.files_added == 1
+    after = await snapshot(client, collection)
+    chunks = [
+        Chunk(**p) for p, _ in after.values() if p.get("path") == "Data.cs" and p["type"] == "chunk"
+    ]
+    assert_complete_source(source, chunks)
+    assert any(c.name == "Read" and c.chunk_type == "function" for c in chunks)
+    metadata = await restored._storage.get_indexed_files_metadata(collection)
+    assert all(
+        metadata[p]["chunk_policy"] == CHUNK_POLICIES["csharp"] for p in ("Data.cs", "Program.cs")
+    )
+    assert await restored.index(str(root)) == (0, 0, None)
+    await assert_vocabulary_matches_points(restored, client, collection)
+
+
+async def test_incremental_chunk_policy_replaces_only_stale_files_once(
+    offline_index, tmp_path, monkeypatch
+):
+    make, client = offline_index
+    root = tmp_path / "repo"
+    root.mkdir()
+    legacy = {
+        "Guide.MD": "# Install\r\n## From source\r\nmake\r\n# Usage\r\nrun\r\n",
+        "Widget.CS": 'app.Run();\nclass Widget { public string Render() => "café"; }\n',
+    }
+    current = {
+        "ready.md": "# Current\ntext\n",
+        "ready.cs": "record Current(int Id);\n",
+        "keep.py": "def keep(): pass\n",
+        "keep.ipynb": '{"cells":[{"cell_type":"code","source":"print(1)"}]}',
+    }
+    for path, source in (legacy | current).items():
+        (root / path).write_bytes(source.encode())
+
+    # Seed real fixed-size chunks, unchanged source hashes and stats. One file
+    # predates policy markers and the other carries a superseded marker.
+    old = make()
+    with monkeypatch.context() as seed:
+        seed.setattr(
+            indexing_module,
+            "chunk_file_with_policy",
+            lambda text, lang: chunk_file_with_policy(
+                text, "text" if text in legacy.values() else lang
+            ),
+        )
+        await old.index(str(root))
+    collection = old._storage.collection_name(str(root))
+    await client.delete_payload(
+        collection, keys=["chunk_policy"], points=[old._storage._point_id("file", "Guide.MD")]
+    )
+    await client.set_payload(
+        collection,
+        payload={"chunk_policy": "old"},
+        points=[old._storage._point_id("file", "Widget.CS")],
+    )
+    before = await snapshot(client, collection)
+    service = make()
+    status = await service.get_status(str(root))
+    assert status["collection"] == collection
+    assert status["pending_changes"] == {"modified": 2, "added": 0, "deleted": 0}
+    read = MagicMock(wraps=discovery_module._read_indexable_content)
+    monkeypatch.setattr(discovery_module, "_read_indexable_content", read)
+    files, _, stats = await service.index(str(root))
+    assert stats.was_incremental and files == stats.files_modified == 2
+    assert sorted(call.args[0].name for call in read.call_args_list) == sorted(legacy)
+    after = await snapshot(client, collection)
+    for key, (payload, vector) in before.items():
+        if payload.get("path") in current:
+            assert after[key] == (payload, vector)
+    metadata = await service._storage.get_indexed_files_metadata(collection)
+    assert metadata["Guide.MD"]["chunk_policy"] == CHUNK_POLICIES["markdown"]
+    assert metadata["Widget.CS"]["chunk_policy"] == CHUNK_POLICIES["csharp"]
+    for path, source in legacy.items():
+        chunks = [
+            Chunk(**p) for p, _ in after.values() if p.get("path") == path and p["type"] == "chunk"
+        ]
+        assert_complete_source(source, chunks)
+        assert all(c.content != source for c in chunks)
+    exact = service._storage.exact_match_search
+    (section,) = await exact(collection, "make", mode="chunk", limit=10)
+    assert (section.name, section.start_line, section.end_line) == ("Install > From source", 1, 3)
+    (method,) = await exact(collection, "Render", mode="chunk", limit=10, names_only=True)
+    assert method.name == "Render" and method.chunk_type == "function"
+    await assert_vocabulary_matches_points(service, client, collection)
+
+    read.reset_mock()
+    service._embedder.document_inputs.clear()
+    assert await service.index(str(root)) == (0, 0, None)
+    read.assert_not_called()
+    assert service._embedder.document_inputs == []
 
 
 async def test_incremental_segment_shrink_grow_and_delete_remove_stale_vocabulary(

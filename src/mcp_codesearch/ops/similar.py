@@ -8,7 +8,12 @@ from mcp_codesearch.ops._common import DEFAULT_DEPS, Deps, resolve_scope
 from mcp_codesearch.ops.indexing import ensure_index
 from mcp_codesearch.ops.models import OpError, ReferencesOpResult, SearchOpResult
 from mcp_codesearch.search.preprocess import ParsedQuery
-from mcp_codesearch.search.query import keyword_only_warning, path_filter, path_pushdown_tokens
+from mcp_codesearch.search.query import (
+    filter_retry_limit,
+    keyword_only_warning,
+    path_filter,
+    path_pushdown_tokens,
+)
 
 
 async def run_find_similar(
@@ -51,35 +56,41 @@ async def run_find_similar(
     except EmbeddingServiceError as e:
         warning = keyword_only_warning(e)
 
+    normalized = code.strip().lower() if exclude_self else None
     async with indexing.consistent_read(
         [col_name],
         prepare=lambda: global_vocab.vectorize_query(code),
     ) as snapshot:
-        if dense_query is not None:
-            results = await storage.hybrid_search(
-                collection=col_name,
-                dense_query=dense_query,
-                sparse_query=snapshot.prepared,
-                mode="chunk",
-                language=language,
-                limit=fetch_limit,
-                path_text_tokens=path_tokens,
-            )
-        else:
-            results = await storage.sparse_only_search(
-                collection=col_name,
-                sparse_query=snapshot.prepared,
-                mode="chunk",
-                language=language,
-                limit=fetch_limit,
-                path_text_tokens=path_tokens,
-            )
-
-    if in_scope:
-        results = [r for r in results if in_scope(r.path)]
-    if exclude_self:
-        normalized = code.strip().lower()
-        results = [r for r in results if not r.content or r.content.strip().lower() != normalized]
+        while True:
+            if dense_query is not None:
+                candidates = await storage.hybrid_search(
+                    collection=col_name,
+                    dense_query=dense_query,
+                    sparse_query=snapshot.prepared,
+                    mode="chunk",
+                    language=language,
+                    limit=fetch_limit,
+                    path_text_tokens=path_tokens,
+                )
+            else:
+                candidates = await storage.sparse_only_search(
+                    collection=col_name,
+                    sparse_query=snapshot.prepared,
+                    mode="chunk",
+                    language=language,
+                    limit=fetch_limit,
+                    path_text_tokens=path_tokens,
+                )
+            results = [
+                r
+                for r in candidates
+                if (not in_scope or in_scope(r.path))
+                and (not normalized or not r.content or r.content.strip().lower() != normalized)
+            ]
+            larger = filter_retry_limit(fetch_limit, len(candidates), len(results), limit + 1)
+            if larger is None:
+                break
+            fetch_limit = larger
     return SearchOpResult(
         path=scope.root,
         prefix=scope.prefix,
@@ -110,34 +121,45 @@ async def run_find_references(
     col_name = storage.collection_name(scope.root)
     indexing = await deps.indexing_service()
     pool = (limit + 1) * 3
+    symbol_lower = symbol.lower()
 
     # rank=False keeps matches in scroll order rather than ranking name matches
     # (the definition, score 3.0) first: this search drops the definition to
     # surface usages, so a ranked pool of same-named definitions would crowd
     # out the content references it wants.
     async with indexing.consistent_read([col_name]):
-        candidates = await storage.exact_match_search(
-            collection=col_name,
-            query=symbol,
-            mode="chunk",
-            limit=pool,
-            path_text_tokens=await path_pushdown_tokens(storage, col_name, scope.prefix) or None,
-            path_predicate=path_filter(ParsedQuery(text=""), scope.prefix),
-            rank=False,
-        )
+        tokens = await path_pushdown_tokens(storage, col_name, scope.prefix)
+        in_scope = path_filter(ParsedQuery(text=""), scope.prefix)
+        while True:
+            candidates = await storage.exact_match_search(
+                collection=col_name,
+                query=symbol,
+                mode="chunk",
+                limit=pool,
+                path_text_tokens=tokens or None,
+                path_predicate=in_scope,
+                rank=False,
+                source_only=True,
+            )
+            results = []
+            for r in candidates:
+                # Older overviews can predate the source_coverage flag.
+                if r.chunk_type in {"class_overview", "file_overview"}:
+                    continue
+                if symbol_lower not in (r.content or "").lower():
+                    continue
+                # A Markdown section's name is a breadcrumb, not a declaration.
+                if r.chunk_type != "section" and (r.name or "").lower() == symbol_lower:
+                    if include_definition:
+                        kind = f"[DEFINITION] {r.chunk_type or 'unknown'}"
+                        results.append(r.model_copy(update={"chunk_type": kind}))
+                else:
+                    results.append(r)
+            larger = filter_retry_limit(pool, len(candidates), len(results), limit + 1)
+            if larger is None:
+                break
+            pool = larger
 
-    results = []
-    symbol_lower = symbol.lower()
-    for r in candidates:
-        content_lower = (r.content or "").lower()
-        name_lower = (r.name or "").lower()
-        is_definition = name_lower == symbol_lower
-        if is_definition and not include_definition:
-            continue
-        if symbol_lower in content_lower or symbol_lower in name_lower:
-            if is_definition:
-                r.chunk_type = f"[DEFINITION] {r.chunk_type or 'unknown'}"
-            results.append(r)
     return ReferencesOpResult(
         path=scope.root,
         prefix=scope.prefix,
