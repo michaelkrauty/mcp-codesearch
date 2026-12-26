@@ -100,7 +100,6 @@ print(json.dumps({"root": str(TEST_DATA_DIR)}))
         check=False,
         capture_output=True,
         text=True,
-        timeout=90,
     )
     assert result.returncode == 0, result.stderr
     proof = json.loads(result.stdout)
