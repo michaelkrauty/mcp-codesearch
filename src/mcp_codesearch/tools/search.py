@@ -41,7 +41,8 @@ async def code_search(
     """Search code by meaning, automatically updating the index.
 
     A query can include fn:NAME, class:NAME, path:PART, -path:PART, file:GLOB and
-    scope:function|class|test|impl. A query in double quotes matches exactly.
+    scope:function|class|test|impl. A phrase in double quotes, alone or with these
+    filters, matches exactly. language is a name or file extension: python or ts.
 
     path defaults to the Git root. Use paths for several codebases, with
     global_ranking for one ranking of them all. since limits the search to files

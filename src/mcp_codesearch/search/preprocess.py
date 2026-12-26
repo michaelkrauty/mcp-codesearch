@@ -283,9 +283,14 @@ def expand_synonyms(
 
 
 def quoted_phrase(query: str) -> str | None:
-    """Remove just the outer quotes of a whole-query literal."""
+    """Remove just the outer quotes of a whole-query literal.
+
+    It can contain quotes, but not one that ends it early, as in ``"a" and "b"``.
+    """
     text = query.strip()
-    return text[1:-1] if text.startswith('"') and text.endswith('"') else None
+    if len(text) < 2 or text[0] != '"' or text[-1] != '"':
+        return None
+    return None if re.match(r'[^"]*"\s', text[1:-1]) else text[1:-1]
 
 
 # C# indexes the full operator name, including checked and conversion targets.
@@ -311,12 +316,21 @@ def parse_query(query: str) -> ParsedQuery:
       - path:part of the directories
       - -path:exclude (negative)
 
+    Filters can stand beside a quoted phrase, which stays in quotes in ``text``.
+    Those inside the quotes are part of the phrase.
+
     Example: "function:processData error handling"
            -> ParsedQuery(text="error handling", function_name="processData")
     """
     result = ParsedQuery(text=query)
     if quoted_phrase(query) is not None:
         return result
+    quoted = re.search(r'(?<!\S)".*"(?!\S)', query, re.S)
+    if quoted and quoted_phrase(quoted[0]) is not None:
+        filters = parse_query(query[: quoted.start()] + query[quoted.end() :])
+        if not filters.text:
+            filters.text = quoted[0]
+            return filters
     remaining = query
 
     # Operators start a token. A word boundary alone also matches inside code
@@ -332,7 +346,9 @@ def parse_query(query: str) -> ParsedQuery:
     match = re.search(r'(?<!\S)(?:class|cls|type|struct):(@?\w+)(?!\S)', remaining, re.I)
     if match:
         result.class_name = match.group(1)
-        result.chunk_type = "class"  # Treat struct as class for filtering purposes
+        # Treat struct as class for filtering purposes. Beside fn:, it names the
+        # class that a method belongs to.
+        result.chunk_type = result.chunk_type or "class"
         remaining = remaining[:match.start()] + remaining[match.end():]
 
     # file:pattern

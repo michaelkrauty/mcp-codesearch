@@ -484,3 +484,33 @@ async def test_files_of_an_unreadable_directory_stay_in_the_index(backend, repo,
     after = await backend.storage.get_indexed_files_metadata(name)
     assert after == {path: meta for path, meta in before.items() if path != "srcs/other.py"}
     assert backend.registered() == await backend.frequencies(repo)
+
+
+@pytest.mark.parametrize("name", ["pool.go", "pool.py"])
+async def test_method_is_found_by_its_class(name, backend, tmp_path):
+    root = tmp_path / "src"
+    root.mkdir()
+    if name == "pool.go":
+        source = "package p\n"
+        for kind in ("WorkerPool", "Cache"):
+            source += f"type {kind} struct{{}}\nfunc (x *{kind}) Reset() {{}}\n"
+    else:
+        source = "".join(
+            f"class {kind}:\n    def Reset(self): ...\n" for kind in ("WorkerPool", "Cache")
+        )
+    (root / name).write_text(source)
+    for query in ("fn:Reset class:WorkerPool", "class:pool fn:reset empty the queue"):
+        found = await _json(code_search, query, str(root))
+        assert [r["name"] for r in found["results"]] == ["Reset"]
+        assert found["results"][0]["start_line"] == (3 if name == "pool.go" else 2)
+    found = await _json(code_search, "struct:WorkerPool", str(root))
+    assert [r["name"] for r in found["results"]] == ["WorkerPool"]
+
+
+async def test_phrase_is_matched_exactly_within_the_filters(backend, repo):
+    query = '"return backoff(call)" path:src'
+    found = await _json(code_search, query, str(repo), mode="chunk")
+    assert {r["path"] for r in found["results"]} == {"src/net/retry.py", "srcs/other.py"}
+    found = await _json(code_search, f"{query} -path:srcs", str(repo), mode="chunk", language="PY")
+    assert [r["path"] for r in found["results"]] == ["src/net/retry.py"]
+    assert (await _json(code_search, '"call backoff" path:src', str(repo)))["results"] == []

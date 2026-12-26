@@ -170,11 +170,19 @@ code_search("struct:Message")
 # Combined
 code_search("function:process_data path:src -path:test")
 
-# Exact phrase: the whole query in double quotes
+# A method of a class
+code_search("fn:reset class:WorkerPool")
+
+# Exact phrase in double quotes, alone or with filters
 code_search('"exact function name"')
+code_search('"exact function name" path:src file:*.py')
 ```
 
-A query of one word also looks up what is defined under that name, and puts it first. Use `fn:NAME` or `class:NAME` to restrict named results to functions and methods or to types. Double quotes around the entire query make even `path:src` or `fn:run` literal text.
+A query of one word also looks up what is defined under that name, and puts it first. Use `fn:NAME` or `class:NAME` to restrict named results to functions and methods or to types. Inside a quoted phrase, even `path:src` or `fn:run` is literal text. Quotes among other words do not ask for an exact match, and a query of several quoted phrases is an error.
+
+The language filter (`-l`, `language`) takes a name or a file extension in any case, such as `typescript`, `ts` or `tsx`. An unknown one is an error that lists the languages.
+
+`codesearch similar -F FILE` leaves out the file itself if it is in the codebase, but shows copies elsewhere. For any other snippet, the CLI and `find_similar` leave out the chunks it contains. `--include-self` or `exclude_self=False` keeps them.
 
 ### Synonym Expansion
 

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import re
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Literal
@@ -16,6 +17,7 @@ from mcp_codesearch.ops._common import (
     Deps,
     as_op_error,
     prefix_in,
+    resolve_language,
     resolve_root,
     resolve_scope,
 )
@@ -30,7 +32,7 @@ from mcp_codesearch.ops.models import (
     SearchOpResult,
 )
 from mcp_codesearch.search import query as search_query
-from mcp_codesearch.search.preprocess import parse_query
+from mcp_codesearch.search.preprocess import parse_query, quoted_phrase
 from mcp_codesearch.services.search_service import SearchQuery
 
 if TYPE_CHECKING:
@@ -48,15 +50,21 @@ MAX_PUSHDOWN_PATHS = 500
 
 
 def _check_query(query: str) -> None:
-    """Reject an empty query.
+    """Reject a query that is empty, or has nothing but empty quotes besides filters.
 
-    Surrounding quotes are stripped too, so a quote-only query is rejected here
-    rather than routed to an empty exact-phrase search.
+    Several phrases are rejected as well, as only one can be matched exactly.
     """
-    if not query or not query.strip().strip('"').strip():
+    text = parse_query(query or "").text
+    if not query or not query.strip() or (text and not text.replace('"', "").strip()):
         raise OpError(
             "the query cannot be empty. Describe what the code does, such as 'websocket "
             "reconnection', or name it: fn:parse, class:Config, 'auth path:src -path:test'.",
+            "invalid_input",
+        )
+    if quoted_phrase(text) is None and re.fullmatch(r'\s*"[^"]*"(?:\s+"[^"]*")+\s*', text):
+        raise OpError(
+            "only one quoted phrase can be matched exactly. Search for each on its own, or "
+            "leave out the quotes to search by meaning.",
             "invalid_input",
         )
 
@@ -75,6 +83,7 @@ async def run_code_search(
     """Semantic search over one codebase, indexing it incrementally first."""
     _check_query(query)
     limit = validate_limit(limit, default=10)
+    language = resolve_language(language)
     scope = await resolve_scope(path, deps)
     prefix = prefix_in(scope, path_prefix)
     index = await ensure_index(scope.root, deps)
@@ -127,6 +136,7 @@ async def run_search_multiple(
     """
     _check_query(query)
     limit = validate_limit(limit, default=10)
+    language = resolve_language(language)
     if not paths:
         raise OpError("paths cannot be empty", "invalid_input")
     invalid = []
@@ -326,6 +336,7 @@ async def run_search_changed(
     if not since.strip():
         raise OpError("since cannot be empty", "invalid_input")
     limit = validate_limit(limit, default=10)
+    language = resolve_language(language)
     scope = await resolve_scope(path, deps)
     prefix = prefix_in(scope, path_prefix)
 

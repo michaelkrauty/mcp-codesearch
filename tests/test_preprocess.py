@@ -1,5 +1,7 @@
 """Tests for query preprocessing."""
 
+import pytest
+
 from mcp_codesearch.search.preprocess import (
     _MAX_INDEXED_TOKEN_LEN,
     ParsedQuery,
@@ -8,6 +10,7 @@ from mcp_codesearch.search.preprocess import (
     infer_language,
     parse_query,
     preprocess_query,
+    quoted_phrase,
 )
 from mcp_codesearch.storage.qdrant import QdrantStorage
 
@@ -293,3 +296,36 @@ class TestFilePatternPushdownTokens:
         """The local cutoff must mirror the storage layer's indexed token
         limit, or pushdown could query never-indexed tokens."""
         assert _MAX_INDEXED_TOKEN_LEN == QdrantStorage._TEXT_INDEX_MAX_TOKEN_LEN
+
+
+class TestQuotedPhrases:
+    @pytest.mark.parametrize(
+        ("query", "phrase"),
+        [
+            ('"a b"', "a b"),
+            ('"say "hello" now"', 'say "hello" now'),
+            ('"f("a", "b")"', 'f("a", "b")'),
+            ('"', None),
+            ('"a" "b"', None),
+            ('"a" and "b"', None),
+            ('"a" b', None),
+        ],
+    )
+    def test_quotes_must_enclose_the_whole_text(self, query, phrase):
+        assert quoted_phrase(query) == phrase
+
+    def test_filters_beside_a_phrase_apply(self):
+        parsed = parse_query('fn:run -path:test "a path:b "c"" path:src file:*.py scope:impl')
+        assert parsed == ParsedQuery(
+            text='"a path:b "c""',
+            function_name="run",
+            chunk_type="function",
+            exclude_paths=["test"],
+            path_prefix="src",
+            file_pattern="*.py",
+            scope="impl",
+        )
+
+    def test_quotes_among_words_are_text(self):
+        parsed = parse_query('prints "hello" path:src')
+        assert (parsed.text, parsed.path_prefix) == ('prints "hello"', "src")

@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+from pathlib import Path
+
 from vector_core import EmbeddingServiceError, validate_limit
 
-from mcp_codesearch.ops._common import DEFAULT_DEPS, Deps, resolve_scope
+from mcp_codesearch.ops._common import DEFAULT_DEPS, Deps, resolve_language, resolve_scope
 from mcp_codesearch.ops.indexing import ensure_index
 from mcp_codesearch.ops.models import OpError, ReferencesOpResult, SearchOpResult
 from mcp_codesearch.search.preprocess import ParsedQuery
@@ -14,6 +16,7 @@ from mcp_codesearch.search.query import (
     path_filter,
     path_pushdown_tokens,
 )
+from mcp_codesearch.storage.qdrant import SearchResult
 
 
 async def run_find_similar(
@@ -23,9 +26,14 @@ async def run_find_similar(
     limit: int = 10,
     language: str | None = None,
     exclude_self: bool = True,
+    source: str | Path | None = None,
     deps: Deps = DEFAULT_DEPS,
 ) -> SearchOpResult:
     """Find indexed chunks similar to ``code``.
+
+    ``exclude_self`` leaves out the file that the code is from, if ``source`` names
+    one in the codebase, but keeps copies elsewhere. Of any other code, it leaves
+    out every chunk that the code contains.
 
     Falls back to sparse-only matching (and says so in ``warning``) when the
     embedding service is unavailable.
@@ -33,6 +41,7 @@ async def run_find_similar(
     if not code or not code.strip():
         raise OpError("the code snippet cannot be empty", "invalid_input")
     limit = validate_limit(limit, default=10)
+    language = resolve_language(language)
     scope = await resolve_scope(path, deps)
     index = await ensure_index(scope.root, deps)
 
@@ -56,7 +65,17 @@ async def run_find_similar(
     except EmbeddingServiceError as e:
         warning = keyword_only_warning(e)
 
-    normalized = code.strip().lower() if exclude_self else None
+    own_path = None
+    if source is not None and (file := Path(source).resolve()).is_relative_to(scope.root):
+        own_path = file.relative_to(scope.root).as_posix()
+    normalized = code.lower()
+
+    def is_self(result: SearchResult) -> bool:
+        if own_path is not None:
+            return result.path == own_path
+        content = (result.content or "").strip().lower()
+        return bool(content) and content in normalized
+
     async with indexing.consistent_read(
         [col_name],
         prepare=lambda: global_vocab.vectorize_query(code),
@@ -84,8 +103,7 @@ async def run_find_similar(
             results = [
                 r
                 for r in candidates
-                if (not in_scope or in_scope(r.path))
-                and (not normalized or not r.content or r.content.strip().lower() != normalized)
+                if (not in_scope or in_scope(r.path)) and not (exclude_self and is_self(r))
             ]
             larger = filter_retry_limit(fetch_limit, len(candidates), len(results), limit + 1)
             if larger is None:

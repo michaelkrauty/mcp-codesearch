@@ -12,8 +12,9 @@ codesearch retry with backoff -p repo-a -p repo-b --global
 codesearch error handling --since main --prefix src
 codesearch 'fn:Reset path:src'              # functions and methods under matching directories
 codesearch 'setup file:*.md'               # Markdown hits include their heading path
-codesearch '"exact phrase"'    # double quotes around the whole query, single quotes for the shell
-codesearch similar -F snippet.py
+codesearch 'fn:Reset class:WorkerPool'      # a method of a class
+codesearch '"exact phrase"'                 # single quotes for the shell; filters can follow the phrase
+codesearch similar -F src/retry.ts -l ts    # leaves out the file itself
 codesearch refs UserService
 codesearch index --dry-run --show-files
 codesearch collections cleanup
