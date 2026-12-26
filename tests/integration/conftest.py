@@ -82,11 +82,13 @@ def error_contains(result, text: str) -> bool:
 
 
 def qdrant_available() -> bool:
-    """Check if Qdrant is running."""
+    """The root bootstrap supplies a non-HTTP URL unless explicitly enabled."""
+    if not settings.qdrant_url.startswith(("http://", "https://")):
+        return False
     try:
         response = httpx.get(f"{settings.qdrant_url.rstrip('/')}/collections", timeout=2.0)
         return response.status_code == 200
-    except Exception:
+    except (httpx.HTTPError, httpx.InvalidURL):
         return False
 
 
@@ -96,28 +98,8 @@ requires_qdrant = pytest.mark.skipif(
 
 
 def qdrant_and_embeddings_available() -> bool:
-    """Whether the full stack can actually serve these tests.
-
-    The embedding half is checked by embedding something, not by pinging
-    /v1/models: a service can list models while rejecting the configured one,
-    and only a real response reveals the vector width. That width has to match
-    what settings expect, because a mismatch fails every upsert for reasons
-    that say nothing about the code under test.
-    """
-    try:
-        if httpx.get(f"{settings.qdrant_url}/collections", timeout=2.0).status_code != 200:
-            return False
-
-        response = httpx.post(
-            f"{settings.embedding_url.rstrip('/')}/v1/embeddings",
-            json={"model": settings.embedding_model, "input": "probe"},
-            timeout=10.0,
-        )
-        if response.status_code != 200:
-            return False
-        return len(response.json()["data"][0]["embedding"]) == settings.embedding_dim
-    except Exception:
-        return False
+    """The root bootstrap enables embeddings only after a successful model probe."""
+    return qdrant_available() and settings.embedding_url.startswith(("http://", "https://"))
 
 
 # Tests that index or search for real need both services. Without them the

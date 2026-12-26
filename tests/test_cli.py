@@ -246,6 +246,8 @@ def test_option_abbreviations_are_rejected(argv, capsys):
     [
         (["auth", "-path:test", "-n", "5"], ["search", "-n", "5", "--", "auth", "-path:test"]),
         (["-path:test", "auth"], ["search", "--", "-path:test", "auth"]),
+        (["-PATH:test", "auth"], ["search", "--", "-PATH:test", "auth"]),
+        (["auth", "-path:"], ["search", "--", "auth", "-path:"]),
         (
             ["auth", "--prefix", "src", "-path:test"],
             ["search", "--prefix", "src", "--", "auth", "-path:test"],
@@ -603,6 +605,18 @@ def test_multi_repo_global_json(monkeypatch, capsys):
     assert result["file"] == "/abs/a/src/a.py"
     assert payload["skipped"] == [{"path": "b", "error": "down"}]
     assert "skipped b" in err
+
+
+@pytest.mark.parametrize("fmt", ["text", "markdown"])
+def test_global_ranking_shows_rank_instead_of_incomparable_scores(fmt, monkeypatch, capsys):
+    hits = [GlobalSearchHit(1, "a", "/abs/a", 0.016, _result())]
+    _fake(
+        monkeypatch,
+        "mcp_codesearch.ops.search.run_search_multiple",
+        MultiSearchOpResult(True, [], hits=hits),
+    )
+    code, out, _ = _run(capsys, "q", "-p", "a", "-p", "b", "--global", "-f", fmt)
+    assert code == 0 and "rank 1" in out and "score" not in out
 
 
 @pytest.mark.parametrize("option", [("--prefix", "src"), ("--exclude", "t"), ("--since", "main")])

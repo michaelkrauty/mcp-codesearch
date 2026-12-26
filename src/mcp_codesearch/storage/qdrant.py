@@ -639,13 +639,13 @@ class QdrantStorage:
         Get full metadata for all indexed files.
 
         Returns:
-            Dict mapping rel_path -> {"file_hash", "mtime", "size_bytes"}
+            Dict mapping rel_path to file_hash, mtime, size_bytes and chunk_policy.
         """
         result: dict[str, dict[str, Any]] = {}
         async for record in self._core.scroll_records(
             collection,
             [FieldCondition(key="type", match=MatchValue(value="file"))],
-            payload_fields=["path", "file_hash", "mtime", "size_bytes"],
+            payload_fields=["path", "file_hash", "mtime", "size_bytes", "chunk_policy"],
             limit=5000,
         ):
             payload = record.payload or {}
@@ -657,6 +657,7 @@ class QdrantStorage:
                 "file_hash": payload.get("file_hash", ""),
                 "mtime": payload.get("mtime", 0.0),
                 "size_bytes": payload.get("size_bytes", 0),
+                "chunk_policy": payload.get("chunk_policy"),
             }
         return result
 
@@ -871,6 +872,7 @@ class QdrantStorage:
         "name",
         "summary",
         "content",
+        "source_coverage",
         "language",
         "chunk_type",
         "start_line",
@@ -967,6 +969,8 @@ class QdrantStorage:
         path_predicate: Callable[[str], bool] | None = None,
         rank: bool = True,
         names_only: bool = False,
+        result_predicate: Callable[[SearchResult], bool] | None = None,
+        source_only: bool = False,
     ) -> list[SearchResult]:
         """
         Exact search for a phrase in the stored content, names and summaries.
@@ -1000,6 +1004,10 @@ class QdrantStorage:
         termination threshold, so token-level false positives (init hits
         in db_pool.py while searching file:db.py) cannot exhaust the scan
         budget either.
+
+        result_predicate checks constraints such as the kind of a named
+        definition before a hit can count toward either limit. source_only
+        requires a match in actual source text, not a display name or overview.
 
         rank (default True) returns the highest-scored ``limit`` matches by
         scanning a larger candidate pool and sorting by field-tier score, so
@@ -1060,11 +1068,15 @@ class QdrantStorage:
                 query,
                 limit,
                 path_predicate=path_predicate,
+                result_predicate=result_predicate,
+                source_only=source_only,
                 rank=rank,
             )
 
         if self._text_prefilter_applicable(query) and await self._ensure_text_indexes(collection):
             fields = ("name",) if names_only else self._TEXT_INDEX_FIELDS
+            if source_only:
+                fields = ("content",)
             candidates = [FieldCondition(key=f, match=MatchText(text=query)) for f in fields]
             try:
                 results = await scan(Filter(must=conditions, should=candidates))  # type: ignore[arg-type]
@@ -1091,6 +1103,8 @@ class QdrantStorage:
         limit: int,
         path_predicate: Callable[[str], bool] | None = None,
         rank: bool = True,
+        result_predicate: Callable[[SearchResult], bool] | None = None,
+        source_only: bool = False,
     ) -> list[SearchResult]:
         """Scroll the collection, score word-boundary matches, and return the
         highest-scored ``limit`` of them.
@@ -1172,6 +1186,9 @@ class QdrantStorage:
                 if point_type == "__metadata__":
                     continue
 
+                if source_only and not p.get("source_coverage", True):
+                    continue
+
                 # Precise path constraint: skip before any match counting
                 # so path false positives cannot consume the result limit
                 # or trip early termination.
@@ -1189,12 +1206,14 @@ class QdrantStorage:
                 name_match = _safe_regex_search(compiled_pattern, name, query_lower)
                 summary_match = _safe_regex_search(compiled_pattern, summary, query_lower)
                 content_match = _safe_regex_search(compiled_pattern, content, query_lower)
+                if source_only and not content_match:
+                    continue
 
                 if name_match or summary_match or content_match:
                     # Field-based scoring: name > summary > content
                     score = self._NAME_SCORE if name_match else 2.0 if summary_match else 1.0
                     result = _search_result(p, score)
-                    if result is None:
+                    if result is None or (result_predicate and not result_predicate(result)):
                         continue
 
                     # Track high-quality results for early termination

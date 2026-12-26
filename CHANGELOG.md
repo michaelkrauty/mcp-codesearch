@@ -1,5 +1,20 @@
 # Changelog
 
+## [3.1.0] - 2026-12-26
+
+This release uses vector-core 2.0.1. The next incremental index refreshes Markdown and C# files. Unchanged files in other languages need no work. Embedding fingerprints are unchanged.
+
+### Added
+
+- Markdown hits show a path such as `Setup > Credentials`. ATX headings outside code fences start sections. Long sections split within their boundaries, and a short introduction can share a hit with its first subsection.
+- C# indexing recognizes named types and members, including constructors, operators, properties, fields and events. Statements outside definitions stay searchable.
+
+### Fixed
+
+- Quoted phrases keep literal filter syntax. Function and type searches check the declaration kind, and directory filters no longer match filenames.
+- When filters discard most of the first results, searches, references and similar-code lookups try a wider set of candidates. A cached search no longer confuses different lists of excluded paths.
+- A global file search lists a file reached through two roots only once. The CLI shows the combined rank rather than an unrelated local score. MCP results report truncation.
+
 ## [3.0.0] - 2026-12-23
 
 Existing indexes keep working, and nothing is embedded again. Keyword search benefits from the new tokens and weights in files as they change, or in all of them after `codesearch index --force`.

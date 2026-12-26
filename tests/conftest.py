@@ -6,78 +6,70 @@ import os
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
-# Isolate persistence before settings imports; live services require explicit opt-in.
+import httpx
+import pytest
+
+# Pydantic matches environment names case-insensitively. Remove every spelling
+# before setting defaults, including credentials and persistent data paths.
+for key in list(os.environ):
+    if key.upper().startswith(("VECTOR_", "CODESEARCH_", "NOTES_", "GIT_")) or key.upper() in {
+        "HTTP_PROXY",
+        "HTTPS_PROXY",
+        "ALL_PROXY",
+    }:
+        del os.environ[key]
+
+# Stdio subprocesses inherit HOME but not necessarily the service settings.
 _TEST_DATA = TemporaryDirectory(prefix="mcp-codesearch-tests-")
 TEST_DATA_DIR = Path(_TEST_DATA.name)
 atexit.register(_TEST_DATA.cleanup)
-for variable, directory in (
-    ("VECTOR_CACHE_DIR", "cache"),
-    ("VECTOR_SHARED_DATA_DIR", "shared"),
-    ("NOTES_DIR", "notes"),
-):
-    os.environ[variable] = str(TEST_DATA_DIR / directory)
-os.environ["VECTOR_EMBEDDING_CONFIG"] = ""  # Never read the host's embedding.toml
-os.environ.setdefault("VECTOR_EMBEDDING_URL", "http://127.0.0.1:1")
-os.environ.setdefault("VECTOR_QDRANT_URL", "http://127.0.0.1:1")
-# Simulated outages must fail at once instead of being retried for up to ten minutes.
-for role in ("DOCUMENT", "QUERY"):
-    os.environ[f"VECTOR_EMBEDDING_{role}_RETRY_TIMEOUT_SECONDS"] = "0"
-
-# Settings read the environment once, at import, and an unset embedding
-# dimension leaves collection creation raising "embedding_dim not yet
-# initialized" for any test that stores a vector. The suite therefore needs a
-# dimension established before anything imports the settings object, which is
-# why this runs at the top of the root conftest.
-#
-# It cannot simply be a constant. Leaving the dimension unset is what lets the
-# library auto-detect it from the first embedding call, so hardcoding one would
-# silently pin the suite to a width the configured service may not return, and
-# every collection built from it would be incompatible. So: ask the service.
-# One request settles both questions this suite needs answered — whether the
-# service is usable at all, and how wide its vectors are.
-
-_FALLBACK_EMBEDDING_DIM = 128
+_QDRANT_URL = os.environ.get("MCP_CODESEARCH_TEST_QDRANT_URL", "").strip().rstrip("/")
+_EMBEDDING_URL = (
+    os.environ.get("MCP_CODESEARCH_TEST_EMBEDDING_URL", "").strip().rstrip("/").removesuffix("/v1")
+)
+_EMBEDDING_MODEL = os.environ.get("MCP_CODESEARCH_TEST_EMBEDDING_MODEL", "").strip()
+# An unsupported scheme fails before opening a socket, even on a host with local services.
+_OFFLINE = "offline://disabled"
+os.environ.update(
+    HOME=str(TEST_DATA_DIR),
+    XDG_CONFIG_HOME=str(TEST_DATA_DIR / ".config"),
+    XDG_CACHE_HOME=str(TEST_DATA_DIR / ".cache"),
+    XDG_DATA_HOME=str(TEST_DATA_DIR / ".local/share"),
+    GIT_CONFIG_NOSYSTEM="1",
+    NOTES_DIR=str(TEST_DATA_DIR / "notes"),
+    VECTOR_CACHE_DIR=str(TEST_DATA_DIR / "cache"),
+    VECTOR_SHARED_DATA_DIR=str(TEST_DATA_DIR / "shared"),
+    VECTOR_EMBEDDING_CONFIG="",
+    VECTOR_QDRANT_URL=_QDRANT_URL or _OFFLINE,
+    VECTOR_EMBEDDING_MODEL=_EMBEDDING_MODEL,
+    VECTOR_EMBEDDING_DOCUMENT_RETRY_TIMEOUT_SECONDS="0",
+    VECTOR_EMBEDDING_QUERY_RETRY_TIMEOUT_SECONDS="0",
+)
 
 
 def _probe_embedding_service() -> int | None:
-    """Return the configured service's embedding width, or None if unusable.
-
-    Deliberately a real embedding request rather than a liveness ping: a
-    service can serve /v1/models while rejecting the configured model, and a
-    ping cannot report a dimension. Any failure means the full-stack tests
-    could not have run anyway.
-    """
-    url = os.environ.get("VECTOR_EMBEDDING_URL", "http://localhost:8080")
-    model = os.environ.get("VECTOR_EMBEDDING_MODEL", "")
+    """Check the selected model and get its width before any settings are cached."""
+    if not _EMBEDDING_URL:
+        return None
     try:
-        import httpx  # noqa: PLC0415
-
         response = httpx.post(
-            f"{url.rstrip('/')}/v1/embeddings",
-            json={"model": model, "input": "probe"},
+            f"{_EMBEDDING_URL}/v1/embeddings",
+            json={"model": _EMBEDDING_MODEL, "input": "probe"},
             timeout=10.0,
         )
         if response.status_code != 200:
             return None
-        return len(response.json()["data"][0]["embedding"]) or None
-    except Exception:
+        vector = response.json()["data"][0]["embedding"]
+        return len(vector) if isinstance(vector, list) and vector else None
+    except (httpx.HTTPError, httpx.InvalidURL, ValueError, LookupError, TypeError):
         return None
 
 
-# Exposed so the integration conftest can gate on a service that genuinely
-# embeds, rather than one that merely answers a health check.
-EMBEDDING_DIM_FROM_SERVICE = (
-    None if os.environ.get("VECTOR_EMBEDDING_DIM") else _probe_embedding_service()
-)
+# Never pair a real endpoint with the fallback width used by offline tests.
+EMBEDDING_DIM_FROM_SERVICE = _probe_embedding_service()
+os.environ["VECTOR_EMBEDDING_URL"] = _EMBEDDING_URL if EMBEDDING_DIM_FROM_SERVICE else _OFFLINE
+os.environ["VECTOR_EMBEDDING_DIM"] = str(EMBEDDING_DIM_FROM_SERVICE or 128)
 
-# An explicitly exported dimension always wins: a developer pointing the suite
-# at a specific service has already said what width to expect.
-os.environ.setdefault(
-    "VECTOR_EMBEDDING_DIM",
-    str(EMBEDDING_DIM_FROM_SERVICE or _FALLBACK_EMBEDDING_DIM),
-)
-
-import pytest  # noqa: E402 - must follow the environment default above
 from vector_core import settings as vector_core_settings  # noqa: E402
 from vector_core.settings import clear_service_settings_cache  # noqa: E402
 
@@ -103,6 +95,8 @@ def tool_error():
 def isolated_embedding_config(monkeypatch):
     """Ignore the host's embedding.toml and settings cached by earlier tests."""
     monkeypatch.setenv("VECTOR_EMBEDDING_CONFIG", "")
+    clear_service_settings_cache()
+    yield
     clear_service_settings_cache()
 
 
@@ -254,13 +248,16 @@ def test_main():
 
     yield tmp_path
 
+    if not _QDRANT_URL:
+        return
+
     # Cleanup: Delete Qdrant collection
     import asyncio  # noqa: PLC0415
 
     try:
         from mcp_codesearch.storage.qdrant import QdrantStorage  # noqa: PLC0415
 
-        storage = QdrantStorage()
+        storage = QdrantStorage(url=_QDRANT_URL)
 
         async def cleanup():
             try:

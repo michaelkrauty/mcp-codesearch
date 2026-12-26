@@ -16,7 +16,7 @@ The MCP server supports stateless MCP `2026-07-28` requests and legacy MCP clien
 Requires [vector-core](https://github.com/michaelkrauty/vector-core).
 
 ```bash
-pip install git+https://github.com/michaelkrauty/vector-core.git@v2.0.0
+pip install git+https://github.com/michaelkrauty/vector-core.git@v2.0.1
 pip install git+https://github.com/michaelkrauty/mcp-codesearch.git
 ```
 
@@ -29,7 +29,7 @@ pip install -e vector-core/
 pip install -e mcp-codesearch/
 ```
 
-The opt-in `VECTOR_EMBEDDING_INPUT_ENCODING=token_ids` mode requires the `tokenizer` extra: install it with `pip install 'vector-core[tokenizer] @ git+https://github.com/michaelkrauty/vector-core.git@v2.0.0'` or `uv sync --extra tokenizer` in a checkout, and configure the matching local tokenizer. Text remains the default input encoding.
+The opt-in `VECTOR_EMBEDDING_INPUT_ENCODING=token_ids` mode requires the `tokenizer` extra: install it with `pip install 'vector-core[tokenizer] @ git+https://github.com/michaelkrauty/vector-core.git@v2.0.1'` or `uv sync --extra tokenizer` in a checkout, and configure the matching local tokenizer. Text remains the default input encoding.
 
 ## Quick Start
 
@@ -174,7 +174,7 @@ code_search("function:process_data path:src -path:test")
 code_search('"exact function name"')
 ```
 
-A query of one word also looks up what is defined under that name, and puts it first.
+A query of one word also looks up what is defined under that name, and puts it first. Use `fn:NAME` or `class:NAME` to restrict named results to functions and methods or to types. Double quotes around the entire query make even `path:src` or `fn:run` literal text.
 
 ### Synonym Expansion
 
@@ -213,7 +213,9 @@ code_search("handler scope:impl")      # Non-test code only
 | `chunk` | Function/class-level results (detailed) |
 | `both` | Combined ranking (default) |
 
-## AST Chunking
+With `--global`, results from multiple roots show their rank in the combined list. In file mode, a file reachable through two roots is listed only once, even if a different passage won in each root. Filters that cannot be applied directly by the index can require a wider search. Chunk searches, references and similarity searches retry with up to 1,000 candidates when too few survive. Use a text search for an exhaustive list of occurrences.
+
+## Source chunks
 
 Tree-sitter extracts semantic units:
 - Functions (with docstrings)
@@ -221,7 +223,11 @@ Tree-sitter extracts semantic units:
 - Methods (with parent class context)
 - Modules (imports, top-level statements)
 
-Fallback to line-based chunking for non-code files (JSON, YAML, TOML, Markdown).
+C# chunks include named types, methods, constructors, operators, properties, fields and events. Top-level statements and other text outside definitions remain searchable.
+
+Markdown splits at ATX headings (`#` through `######`) outside fenced code blocks. A hit shows the heading path, such as `Setup > Credentials`. Each title in the path is limited to 80 characters without shortening the source text. Tiny parent and child sections can share a chunk. Long sections split into overlapping line windows within the same section. Files without these headings use ordinary line windows.
+
+On the first incremental index after upgrading from 3.0, only Markdown and C# files need new chunks without a source edit. There is no need to force a rebuild. `codesearch index --dry-run --show-files` lists all discoverable files, not just the changes.
 
 AST definitions are supplemented with source spans for every uncovered region, including module-level statements and attributes in large classes. Auxiliary summaries do not replace source coverage. All source chunks are partitioned without dropping text to fit the complete formatted embedding budget, including role and import prefixes. Each segment has its own dense and sparse vectors, complete stored content, language and symbol metadata, and UTF-8 byte offsets. File searches rank matching summaries and source chunks, then return the strongest match per file.
 
@@ -382,9 +388,13 @@ Each indexed codebase gets a unique collection for its path and embedding identi
 **Full tree-sitter AST support (18 languages):**
 Python, JavaScript, TypeScript, Go, Rust, Java, C, C++, Ruby, PHP, Swift, Kotlin, Scala, C#, SQL, JSON, YAML, TOML
 
-**Line-based fallback:** Bash, HTML, CSS, and all other file types (Markdown, Vue, Svelte, config files, etc.) are indexed with line-based chunking.
+**Section and line fallback:** Markdown uses heading paths. Files without a usable parser or recognized sections use line windows.
 
 **Jupyter notebooks (`.ipynb`):** Notebooks are indexed by their *code*. Code cells are extracted (markdown, raw, and output cells are skipped) and chunked as Python with full AST support, so a notebook's functions and classes are searchable just like any other source file. Code-less or unparseable notebooks are skipped.
+
+## Tests
+
+`uv run pytest` uses temporary data and ignores normal service settings. To run integration tests, set `MCP_CODESEARCH_TEST_QDRANT_URL` to a disposable Qdrant instance. Full indexing and search tests also need `MCP_CODESEARCH_TEST_EMBEDDING_URL` and, if required by the endpoint, `MCP_CODESEARCH_TEST_EMBEDDING_MODEL`. The tests create and delete collections and probe the model to determine its vector size.
 
 ## Dependencies
 

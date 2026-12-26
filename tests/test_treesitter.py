@@ -2,7 +2,11 @@
 
 from unittest.mock import patch
 
+import pytest
+from tree_sitter_language_pack import get_parser
+
 from mcp_codesearch.indexer import treesitter
+from mcp_codesearch.indexer.chunker import chunk_file
 from mcp_codesearch.indexer.treesitter import (
     DEFINITION_TYPES,
     LANGUAGE_MAP,
@@ -457,6 +461,10 @@ class TestGenerateClassOverview:
 class TestLanguageSupport:
     """Tests for language mapping and support."""
 
+    @pytest.mark.parametrize("binding", LANGUAGE_MAP.values())
+    def test_binding_exists_in_installed_grammar_pack(self, binding):
+        assert get_parser(binding) is not None
+
     def test_language_map_coverage(self):
         """All common languages are mapped."""
         expected = ["python", "typescript", "javascript", "rust", "go", "java"]
@@ -470,6 +478,96 @@ class TestLanguageSupport:
         for lang in core_languages:
             assert lang in DEFINITION_TYPES
             assert len(DEFINITION_TYPES[lang]) > 0
+
+
+class TestCSharp:
+    @pytest.mark.parametrize(
+        ("declaration", "kind"),
+        [("record", "class"), ("record class", "class"), ("readonly record struct", "struct")],
+    )
+    def test_record_kind_and_member_context(self, declaration, kind):
+        source = f"{declaration} Pair(int Key, int Value) {{ public int Sum() => Key + Value; }}"
+        pair, method = chunk_file(source, "csharp")
+        assert (pair.name, pair.chunk_type, pair.content) == ("Pair", kind, source)
+        assert (method.name, method.context) == ("Sum", f"{kind}:Pair")
+
+    def test_local_functions_keep_their_enclosing_function_context(self):
+        source = "class C { void Outer() { void Local() { int Inner() => 1; } Local(); } }"
+        chunks = chunk_file(source, "csharp")
+        assert chunks[0].content == source
+        assert [(c.name, c.context) for c in chunks if c.chunk_type == "function"] == [
+            ("Outer", "class:C"),
+            ("Local", "class:C.function:Outer"),
+            ("Inner", "class:C.function:Outer.function:Local"),
+        ]
+        assert chunks[-1].content == "int Inner() => 1;"
+
+    def test_member_names_and_contexts_survive_chunk_merging(self):
+        source = """namespace Example;
+interface IWidget { Result Read(); }
+struct Pair { public int Left, Right; }
+enum Choice { A, B }
+delegate Result Handler<T>(T value);
+record Entry(int Id) { public Result Fetch() => new(); }
+record Other(int Id);
+class Widget : IWidget {
+    private Widget first = Create(1, 2), second = new Widget(), last;
+    public event Handler<Widget> Opened, Closed;
+    public event Handler<Widget> Changed { add {} remove {} }
+    public Widget() { Init(); }
+    ~Widget() { Dispose(); }
+    public Widget Value { get; set; }
+    public Widget this[int i] => values[i];
+    public static Widget operator +(Widget a, Widget b) => a;
+    public static Widget operator checked ++(Widget w) => w;
+    public static explicit operator List<Result>?(Widget w) => w.Values;
+    public static implicit operator int(Widget w) => w.Count;
+    Result IWidget.Read() => new();
+    public record Nested(int Id) { public void Save() {} }
+}
+"""
+        chunks = [c for c in chunk_file(source, "csharp") if c.chunk_type != "block"]
+        assert [(c.chunk_type, c.name) for c in chunks if c.context is None] == [
+            ("interface", "IWidget"), ("struct", "Pair"), ("enum", "Choice"),
+            ("type", "Handler"), ("class", "Entry"), ("class", "Other"), ("class", "Widget"),
+        ]
+        assert [(c.chunk_type, c.name) for c in chunks if c.context == "class:Widget"] == [
+            ("field", "first"), ("field", "second"), ("field", "last"),
+            ("event", "Opened"), ("event", "Closed"), ("event", "Changed"),
+            ("function", "Widget"), ("function", "~Widget"),
+            ("property", "Value"), ("indexer", "this[]"),
+            ("function", "operator +"), ("function", "operator checked ++"),
+            ("function", "explicit operator List<Result>?"),
+            ("function", "implicit operator int"), ("function", "Read"), ("class", "Nested"),
+        ]
+        nested = {(c.context, c.name) for c in chunks if c.context not in (None, "class:Widget")}
+        assert nested == {
+            ("interface:IWidget", "Read"), ("struct:Pair", "Left"), ("struct:Pair", "Right"),
+            ("class:Entry", "Fetch"), ("class:Widget.class:Nested", "Save"),
+        }
+        fields = [c for c in chunks if c.chunk_type == "field" and c.context == "class:Widget"]
+        assert "".join(c.content for c in fields) == (
+            "private Widget first = Create(1, 2), second = new Widget(), last;"
+        )
+
+    def test_large_constructors_and_destructors_are_functions_not_structs(self, monkeypatch):
+        monkeypatch.setattr(settings, "class_split_threshold", 3)
+        source = """class Owner {
+    public Owner() {
+        Start();
+        Finish();
+    }
+    ~Owner() {
+        Stop();
+        Release();
+    }
+}
+"""
+        overview, ctor, dtor = chunk_with_treesitter(source, "csharp")
+        assert overview.chunk_type == "class_overview" and not overview.source_coverage
+        assert "public Owner()" in overview.content and "~Owner()" in overview.content
+        assert ctor.chunk_type == dtor.chunk_type == "function"
+        assert "Finish();" in ctor.content and "Release();" in dtor.content
 
 
 class TestRealWorldScenarios:

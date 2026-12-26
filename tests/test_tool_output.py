@@ -106,6 +106,7 @@ async def test_keyword_only_results_say_so(tool, output_format, found, monkeypat
     assert out.startswith(f"[{WARNING}]\n")
     assert f"[{INDEX.note}]\n" in out
     assert ("src/a.py" in out) is found
+    assert ("increase limit" in out) is found
 
 
 @pytest.mark.parametrize(

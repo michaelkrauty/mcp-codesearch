@@ -26,7 +26,7 @@ from mcp_codesearch.ops._common import Deps, prefix_in, resolve_root, resolve_sc
 from mcp_codesearch.ops.models import ChangedSearchOpResult, IndexInfo, OpError, Scope
 from mcp_codesearch.search import query as query_module
 from mcp_codesearch.services.indexing_service import IndexingStats, VocabularyRepairStats
-from mcp_codesearch.services.search_service import SearchResponse, SearchService
+from mcp_codesearch.services.search_service import SearchQuery, SearchResponse, SearchService
 from mcp_codesearch.settings import settings
 from mcp_codesearch.storage.qdrant import (
     EmbeddingDeploymentMismatchError,
@@ -795,6 +795,19 @@ def test_search_service_carries_inferred_language():
     assert SearchService._infer_language("useEffect hook", "go") is None
 
 
+async def test_cached_results_do_not_cross_exclusion_lists(tmp_path):
+    storage = _storage()
+    storage.identity.fingerprint = FINGERPRINT
+    storage.exact_match_search = AsyncMock(return_value=[_result("tests/f.py")])
+    search = SearchService(storage, _embedder(), MagicMock())
+    query = SearchQuery('"f"', str(tmp_path), exclude_paths=["tests|vendor"])
+    assert (await search.search(query)).results
+    query.exclude_paths = ["tests", "vendor"]
+    assert not (await search.search(query)).results
+    query.exclude_paths.reverse()
+    assert (await search.search(query)).was_cached
+
+
 async def test_failed_deletions_do_not_stop_a_cleanup(tmp_path):
     names = ["busy", "vanished", "broken", "fine"]
     outcomes = {"busy": TimeoutError(), "vanished": False, "broken": OSError(), "fine": True}
@@ -1080,13 +1093,39 @@ async def test_similar_and_references_say_whether_there_is_more(found, truncated
         assert len(result.results) == min(found, 3) and result.truncated is truncated
 
 
-async def test_references_are_truncated_if_the_scan_was(tmp_path):
-    """The definitions that fill the pool are dropped, so usages can be missing."""
+@pytest.mark.parametrize("count", [1, 2, 3])
+async def test_copies_and_definitions_do_not_crowd_out_other_matches(count, tmp_path):
     storage = _storage()
-    pool = [_result(f"{i}.py", name="Widget") for i in range(9)]
-    storage.exact_match_search = AsyncMock(return_value=pool)
+    copies = [_result(f"def{i}.py", name="Widget", content="class Widget: ...") for i in range(12)]
+    uses = [_result(f"use{i}.py", content="use(Widget)") for i in range(count)]
+
+    async def fetch(limit, **_options):
+        return (copies + uses)[:limit]
+
+    storage.hybrid_search = AsyncMock(side_effect=fetch)
+    storage.exact_match_search = AsyncMock(side_effect=fetch)
+    embedder = _embedder()
+    deps = _deps(storage=storage, embedder=embedder)
+    similar = await ops_similar.run_find_similar(
+        "class Widget: ...", str(tmp_path), limit=2, deps=deps
+    )
+    refs = await ops_similar.run_find_references("Widget", str(tmp_path), limit=2, deps=deps)
+    for found in (similar, refs):
+        assert found.results == uses[:2] and found.truncated is (count > 2)
+    embedder.embed_single_cached.assert_awaited_once()
+
+
+async def test_references_are_truncated_if_the_scan_was(tmp_path):
+    """If even a wider pool contains only definitions, stop and warn about the bound."""
+    storage = _storage()
+    definition = _result(name="Widget")
+
+    async def fetch(limit, **_options):
+        return [definition] * limit
+
+    storage.exact_match_search = AsyncMock(side_effect=fetch)
     refs = await ops_similar.run_find_references(
         "Widget", str(tmp_path), limit=2, deps=_deps(storage=storage)
     )
-    assert storage.exact_match_search.await_args.kwargs["limit"] == len(pool)
+    assert storage.exact_match_search.await_args.kwargs["limit"] == 1000
     assert refs.results == [] and refs.truncated

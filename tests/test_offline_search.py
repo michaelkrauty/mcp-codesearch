@@ -17,12 +17,14 @@ from unittest.mock import AsyncMock
 
 import pytest
 from qdrant_client import AsyncQdrantClient
+from qdrant_client.models import PointStruct
 from vector_core import EmbeddingClient, GlobalVocabulary
 from vector_core.embeddings.tokenization import former_tokens
 from vector_core.errors import EmbeddingUnavailableError
 
 from mcp_codesearch import singletons
 from mcp_codesearch.indexer.journal import IndexIntentStore
+from mcp_codesearch.search.query import search_codebase
 from mcp_codesearch.services import indexing_service
 from mcp_codesearch.services.indexing_service import IndexingService
 from mcp_codesearch.services.search_service import SearchService
@@ -144,6 +146,89 @@ def repo(tmp_path) -> Path:
 
 async def _json(tool, *args, **kwargs) -> dict:
     return json.loads(await tool(*args, **kwargs, output_format="json"))
+
+
+async def test_wrong_kind_cannot_end_an_exact_scan_before_the_class(backend, tmp_path):
+    collection = backend.storage.collection_name(str(tmp_path))
+    await backend.storage.create_collection(collection)
+
+    def point(i, path, kind):
+        return PointStruct(
+            id=i,
+            vector={},
+            payload={"type": "chunk", "path": path, "name": "Target", "chunk_type": kind},
+        )
+
+    # Page one has ten in-scope name matches, all of the wrong kind.
+    points = [point(i, f"pkg/{i}.cs", "function") for i in range(10)]
+    points.extend(point(i, f"test/{i}.cs", "function") for i in range(10, 1000))
+    points.append(point(1000, "pkg/class.cs", "class"))
+    await backend.client.upsert(collection, points)
+    hits = await search_codebase(
+        "class:Target path:pkg",
+        tmp_path,
+        backend.storage,
+        backend.embedder,
+        backend.vocab,
+        limit=11,
+    )
+    assert [r.path for r in hits] == ["pkg/class.cs"]
+
+
+@pytest.mark.parametrize("include_definition", [False, True])
+async def test_markdown_references_require_source_mentions(backend, tmp_path, include_definition):
+    root = tmp_path / "docs"
+    root.mkdir()
+    (root / "guide.md").write_text(
+        "# Widget\nUse `Widget` here.\n# Printer\n## A\nfirst.\n## B\nsecond.\n## C\nPrinterProxy\n"
+    )
+    for symbol, section in (("Widget", "Widget"), ("Printer", "Printer > A")):
+        found = await _json(
+            find_references, symbol, str(root), include_definition=include_definition
+        )
+        assert [(r["name"], r["chunk_type"]) for r in found["results"]] == [(section, "section")]
+
+
+async def test_overview_signatures_are_not_references(backend, tmp_path):
+    root = tmp_path / "src"
+    root.mkdir()
+    (root / "Service.cs").write_text("class Service {\n" + "\n" * 60 + "void Run() {}\n}\n")
+    uses = await _json(find_references, "Run", str(root))
+    assert uses["results"] == []
+    hits = await _json(find_references, "Run", str(root), include_definition=True)
+    assert [r["chunk_type"] for r in hits["results"]] == ["[DEFINITION] function"]
+
+
+async def test_csharp_function_search_keeps_the_complete_member_name(backend, tmp_path):
+    root = tmp_path / "src"
+    root.mkdir()
+    (root / "Service.cs").write_text("""class Service {
+    public Service() {}
+    ~Service() {}
+    void @class() {}
+    public static Service operator +(Service a, Service b) => a;
+    public static Service operator -(Service a, Service b) => a;
+    public static Service operator ++(Service s) => s;
+    public static Service operator checked ++(Service s) => s;
+    public static explicit operator List<Result>?(Service s) => null;
+    public static explicit operator string(Service s) => "";
+    public static implicit operator int(Service s) => 0;
+}
+""")
+    await backend.indexing.index(str(root))
+    for name in (
+        "Service",
+        "~Service",
+        "@class",
+        "operator +",
+        "operator checked ++",
+        "explicit operator List<Result>?",
+        "implicit operator int",
+    ):
+        hits = await search_codebase(
+            f"fn:{name}", root, backend.storage, backend.embedder, backend.vocab
+        )
+        assert [(r.name, r.chunk_type) for r in hits] == [(name, "function")]
 
 
 async def test_definition_comes_before_mentions(backend, repo):

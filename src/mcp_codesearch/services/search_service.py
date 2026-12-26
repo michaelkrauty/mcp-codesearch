@@ -7,6 +7,7 @@ The actual search algorithm is in mcp_codesearch.search.query.
 from __future__ import annotations
 
 import hashlib
+import json
 import logging
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -250,13 +251,18 @@ class SearchService:
         The key includes the path as a prefix (before hash) to enable
         path-specific invalidation.
         """
-        # Serialize exclude_paths consistently (sorted for determinism)
-        exclude_str = "|".join(sorted(query.exclude_paths or []))
-        key_parts = (
-            f"{query.query}|{abs_path}|{query.mode}|"
-            f"{query.language or ''}|{query.limit}|"
-            f"{query.path_prefix or ''}|{exclude_str}|generation={generation}|"
-            f"embedding={self._storage.identity.fingerprint}"
+        # A delimiter can itself occur in a query, prefix or exclusion pattern.
+        key_parts = json.dumps(
+            (
+                query.query,
+                query.mode,
+                query.language,
+                query.limit,
+                query.path_prefix,
+                sorted(query.exclude_paths or []),
+                generation,
+                str(self._storage.identity.fingerprint),
+            )
         )
         key_hash = hashlib.sha256(key_parts.encode()).hexdigest()[:16]
         # Include path prefix for targeted invalidation

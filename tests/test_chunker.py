@@ -1,5 +1,7 @@
 """Tests for code chunking."""
 
+import pytest
+
 from mcp_codesearch.indexer.chunker import (
     _chunk_fixed_size,
     _extract_imports,
@@ -9,6 +11,92 @@ from mcp_codesearch.indexer.chunker import (
     generate_file_summary,
 )
 from mcp_codesearch.indexer.treesitter import Chunk
+from mcp_codesearch.settings import settings
+
+
+class TestMarkdownSections:
+    def test_paths_and_inclusive_ranges_preserve_preamble_and_utf8(self, monkeypatch):
+        monkeypatch.setattr(settings, "chunk_min_lines", 1)
+        source = (
+            "Préface\r\n# Installation ##\r\nIntro\r\n  ###\tFrom source\r\n"
+            "###### Linux 🐧\r\n## Windows\r\n# C#\r\nbody\r\n"
+        )
+        chunks = chunk_file(source, "markdown")
+        assert [(c.name, c.start_line, c.end_line) for c in chunks] == [
+            (None, 1, 1),
+            ("Installation", 2, 3),
+            ("Installation > From source", 4, 4),
+            ("Installation > From source > Linux 🐧", 5, 5),
+            ("Installation > Windows", 6, 6),
+            ("C#", 7, 8),
+        ]
+        assert chunks[0].chunk_type == "block"
+        assert all(c.chunk_type == "section" for c in chunks[1:])
+        assert "".join(c.content for c in chunks) == source
+        for c in chunks:
+            assert source.encode()[c.start_byte : c.end_byte] == c.content.encode()
+
+    def test_tiny_parent_joins_first_child_without_erasing_sibling_names(self):
+        source = "# Build\nIntro\n## Local\nmake\n## CI\nrun\n# Usage\nstart"
+        chunks = chunk_file(source, "markdown")
+        assert [c.name for c in chunks] == ["Build > Local", "Build > CI", "Usage"]
+        assert chunks[0].content == "# Build\nIntro\n## Local\nmake\n"
+        assert "".join(c.content for c in chunks) == source
+
+    def test_long_ancestor_does_not_multiply_source_into_section_names(self):
+        source = "# " + "z" * 8192 + "\n" + "".join(f"## {i}\n" for i in range(1024))
+        chunks = chunk_file(source, "markdown")
+        assert "".join(c.content for c in chunks) == source
+        assert max(len(c.name) for c in chunks) <= 512
+        assert [c.name.split(" > ")[-1] for c in chunks] == [str(i) for i in range(1024)]
+
+    @pytest.mark.parametrize("marker", ["- ", "1. ", "  12) ", "+ ", "* "])
+    def test_fenced_code_in_list_item_does_not_create_or_swallow_headings(self, marker):
+        indent = " " * len(marker)
+        source = f"# Before\n{marker}```python\n{indent}# hidden\n{indent}```\n# After\n"
+        chunks = chunk_file(source, "markdown")
+        assert [c.name for c in chunks] == ["Before", "After"]
+        assert "".join(c.content for c in chunks) == source
+
+    def test_list_fence_closes_relative_to_item_before_leaving_list(self):
+        source = "- ~~~~sh\n  # hidden\n  ~~~\n  # hidden\n     ~~~~\n  # Inside\n# After\n"
+        chunks = chunk_file(source, "markdown")
+        assert [c.name for c in chunks] == [None, "Inside", "After"]
+        assert "".join(c.content for c in chunks) == source
+
+    @pytest.mark.parametrize(("fence", "other"), [("`", "~"), ("~", "`")])
+    def test_only_a_matching_long_enough_fence_can_close(self, fence, other):
+        source = (
+            f"\ufeff# Before\n   {fence * 4}language\n# hidden\n{other * 4}\n# hidden\n"
+            f"{fence * 3}\n# hidden\n{fence * 4}suffix\n# hidden\n    {fence * 5}\n"
+            f"# hidden\n  {fence * 5} \t\n# After\n{fence * 3}\n# still hidden"
+        )
+        chunks = chunk_file(source, "markdown")
+        assert [c.name for c in chunks] == ["Before", "After"]
+        assert "".join(c.content for c in chunks) == source
+
+    def test_headingless_markdown_uses_normal_fallback(self):
+        source = "#tag\n####### too deep\n    # indented\n\\# escaped\n```\n# hidden\n```"
+        assert chunk_file(source, "markdown") == chunk_file(source, "text")
+
+    def test_blank_preamble_and_invalid_backtick_info(self):
+        source = "\n \t\n# Start\n```code```\n# Next\n"
+        first, second = chunk_file(source, "markdown")
+        assert first.name == "Start" and second.name == "Next"
+        assert first.content + second.content == source
+
+    @pytest.mark.parametrize("overlap", [0, 1])
+    def test_long_section_windows_cannot_cross_a_heading(self, monkeypatch, overlap):
+        monkeypatch.setattr(settings, "chunk_max_lines", 3)
+        monkeypatch.setattr(settings, "chunk_min_lines", 2)
+        monkeypatch.setattr(settings, "chunk_overlap_lines", overlap)
+        source = "# A\n1\n2\n3\n4\n5\n# B\n6\n"
+        chunks = chunk_file(source, "markdown")
+        spans = [(1, 3), (3, 5), (5, 6)] if overlap else [(1, 3), (4, 6)]
+        assert [(c.start_line, c.end_line) for c in chunks] == [*spans, (7, 8)]
+        assert all(c.name == "A" and "# B" not in c.content for c in chunks[:-1])
+        assert chunks[-1].name == "B" and chunks[-1].content == "# B\n6\n"
+        assert all(c.content == source[c.start_byte : c.end_byte] for c in chunks)
 
 
 class TestPythonChunking:
