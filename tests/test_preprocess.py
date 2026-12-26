@@ -2,6 +2,7 @@
 
 from mcp_codesearch.search.preprocess import (
     _MAX_INDEXED_TOKEN_LEN,
+    ParsedQuery,
     expand_camelcase,
     file_pattern_pushdown_tokens,
     infer_language,
@@ -91,6 +92,15 @@ class TestQueryParsing:
         assert parsed.function_name == "handleRequest"
         assert "websocket" in parsed.text
 
+    def test_csharp_member_names_are_single_filters(self):
+        for name in ("~@class", "operator checked ++", "explicit operator List<Result>?"):
+            assert parse_query(f"method:{name} path:src") == ParsedQuery(
+                text="", function_name=name, chunk_type="function", path_prefix="src"
+            )
+        assert parse_query("class:@class").class_name == "@class"
+        parsed = parse_query("fn:operator  >= compare")
+        assert (parsed.function_name, parsed.text) == ("operator >=", "compare")
+
     def test_class_prefix(self):
         _, parsed = preprocess_query("class:UserService")
         assert parsed.class_name == "UserService"
@@ -165,6 +175,17 @@ class TestPreprocessIntegration:
 
 class TestParseQueryEdgeCases:
     """Tests for edge cases in parse_query."""
+
+    def test_code_that_looks_like_an_operator_is_not_a_filter(self):
+        for text in (
+            "std::path::Path", "File::open", "file::open", "custom-path:src", "x.fn:f",
+            "fn::operator", "x.fn:@class", "fn:~Service()", "fn:@class()", "fn:operator+(a,b)",
+        ):
+            assert parse_query(text) == ParsedQuery(text=text)
+
+    def test_quoted_operators_are_literal(self):
+        query = '"find fn:f class:T path:src -path:test file:*.py scope:function"'
+        assert parse_query(query) == ParsedQuery(text=query)
 
     def test_file_pattern_filter(self):
         """file:pattern is parsed (lines 304-305)."""

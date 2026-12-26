@@ -16,6 +16,7 @@ if TYPE_CHECKING:
     from mcp_codesearch.storage.qdrant import SearchResult
 
 OutputFormat = Literal["text", "json", "markdown"]
+TRUNCATED = "results truncated; increase limit for more"
 
 
 def notes_for(path: str, result: SearchOpResult) -> list[str]:
@@ -62,6 +63,8 @@ def render_result(
         return render_json(
             hits, truncated=result.truncated, notes=notes, path=result.path, **details
         )
+    if result.truncated:
+        notes.append(TRUNCATED)
     if not result.results:
         return with_notes(notes, empty)
     body = format_results(result.results, output_format)

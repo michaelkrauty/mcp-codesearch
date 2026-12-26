@@ -15,6 +15,7 @@ __all__ = [
     "DenseQueryPreparation",
     "QueryPlan",
     "QueryType",
+    "filter_retry_limit",
     "path_filter",
     "path_pushdown_tokens",
     "prepare_dense_query",
@@ -30,6 +31,7 @@ from mcp_codesearch.search.preprocess import (
     ParsedQuery,
     file_pattern_pushdown_tokens,
     preprocess_query,
+    quoted_phrase,
 )
 from mcp_codesearch.settings import PATH_BOOST_MAX, PATH_BOOST_PATTERNS
 from mcp_codesearch.storage.qdrant import (
@@ -99,14 +101,11 @@ def _plan_query(query: str, parsed: ParsedQuery) -> QueryPlan:
     has_name_filter = bool(parsed.function_name or parsed.class_name)
     has_semantic_text = bool(parsed.text and parsed.text.strip())
 
-    # Detect quoted exact phrases
-    is_quoted = query.strip().startswith('"') and query.strip().endswith('"')
-
-    if is_quoted:
+    if (phrase := quoted_phrase(query)) is not None:
         # Exact phrase search - skip semantic, use exact match
         return QueryPlan(
             query_type=QueryType.EXACT_PHRASE,
-            search_text=query.strip('" '),
+            search_text=phrase,
             name_filter=None,
             skip_embedding=True,
         )
@@ -252,7 +251,7 @@ def path_filter(parsed: ParsedQuery, prefix: str = "") -> Callable[[str], bool] 
     if parsed.path_prefix:
         part = parsed.path_prefix.strip("/")
         if "/" in part:
-            tests.append(lambda path: f"/{part}" in f"/{path}")
+            tests.append(lambda path: f"/{part}" in f"/{path.rpartition('/')[0]}")
         else:
             tests.append(lambda path: part in path.rpartition("/")[0])
     if excluded := parsed.exclude_paths:
@@ -290,6 +289,35 @@ async def path_pushdown_tokens(
     return tokens if tokens and await storage._ensure_text_indexes(collection) else []
 
 
+_DEFINITION_TYPES = {
+    "function": {"function", "method"},
+    "class": {"class", "class_overview", "struct", "interface", "impl", "enum", "type", "module"},
+}
+
+
+def _definition_filter(parsed: ParsedQuery) -> Callable[[SearchResult], bool] | None:
+    """Apply the same name and kind constraints during exact scans and after retrieval."""
+    function = (parsed.function_name or "").lower()
+    cls = (parsed.class_name or "").lower()
+    kinds = _DEFINITION_TYPES.get(parsed.chunk_type or "")
+    if not (function or cls or kinds):
+        return None
+
+    def matches(result: SearchResult) -> bool:
+        # Older points may not record a kind.
+        if kinds and result.chunk_type is not None and result.chunk_type not in kinds:
+            return False
+        name = (result.name or "").lower()
+        if cls not in name:
+            return False
+        # A constructor is not its destructor, nor is operator + the same as operator ++.
+        if function and (name.startswith("~") or " " in function):
+            return function == name
+        return function in name
+
+    return matches
+
+
 def _filter_by_parsed_query(
     results: list[SearchResult],
     parsed: ParsedQuery,
@@ -304,13 +332,8 @@ def _filter_by_parsed_query(
     admits = path_filter(parsed, prefix)
     filtered = [r for r in results if admits(r.path)] if admits else results
 
-    # Filter by function/class name - strict filtering, not just boosting
-    if parsed.function_name:
-        target = parsed.function_name.lower()
-        filtered = [r for r in filtered if r.name and target in r.name.lower()]
-    if parsed.class_name:
-        target = parsed.class_name.lower()
-        filtered = [r for r in filtered if r.name and target in r.name.lower()]
+    if matches := _definition_filter(parsed):
+        filtered = [r for r in filtered if matches(r)]
 
     # Filter by scope (chunk type)
     if parsed.scope:
@@ -320,26 +343,9 @@ def _filter_by_parsed_query(
         elif parsed.scope == "impl":
             # Implementation scope: exclude test files and test-like names
             filtered = [r for r in filtered if not _is_test_result(r)]
-        elif parsed.scope == "function":
-            # Only function/method chunks
-            filtered = [
-                r for r in filtered if r.chunk_type and r.chunk_type in ("function", "method")
-            ]
-        elif parsed.scope == "class":
-            # Only class-like chunks. Includes the structural and type-definition
-            # chunk types the indexer emits (enum, type aliases, module),
-            # which scope:struct/enum/interface/type/module also normalize to.
-            class_types = (
-                "class",
-                "class_overview",
-                "struct",
-                "interface",
-                "impl",
-                "enum",
-                "type",
-                "module",
-            )
-            filtered = [r for r in filtered if r.chunk_type and r.chunk_type in class_types]
+        elif parsed.scope in _DEFINITION_TYPES:
+            kinds = _DEFINITION_TYPES[parsed.scope]
+            filtered = [r for r in filtered if r.chunk_type in kinds]
 
     return filtered
 
@@ -371,6 +377,16 @@ def _merge_results(
 
 # A query of one word can be the name of something in the code.
 _IDENTIFIER = re.compile(r"[^\W\d]\w*")
+
+
+def filter_retry_limit(pool: int, fetched: int, kept: int, target: int) -> int | None:
+    """Widen a full pool if a filter discarded too many hits, up to 1000 candidates.
+
+    Never cap the initial request or make an absent match pull in a whole large index.
+    """
+    if fetched >= pool and kept < target and 0 < pool < 1000:
+        return min(pool * 10, 1000)
+    return None
 
 
 async def search_codebase(  # noqa: PLR0913, PLR0915
@@ -420,10 +436,13 @@ async def search_codebase(  # noqa: PLR0913, PLR0915
     """
     abs_path = str(Path(codebase_path).resolve())
     col_name = storage.collection_name(abs_path)
-    retrieval_mode = "both" if mode == "file" else mode
 
     # Preprocess query (synonyms + structured syntax parsing)
     processed_query, parsed = preprocess_query(query)
+    # File summaries carry neither a symbol name nor a definition kind.
+    retrieval_mode = "both" if mode == "file" else mode
+    if parsed.chunk_type or parsed.scope in _DEFINITION_TYPES:
+        retrieval_mode = "chunk"
     parsed.exclude_paths.extend(exclude_paths or ())
     prefix = path_prefix or ""
     admits_path = path_filter(parsed, prefix)
@@ -436,13 +455,14 @@ async def search_codebase(  # noqa: PLR0913, PLR0915
 
     # Any constraint applied after retrieval discards candidates, so it needs a
     # wider pool, or fewer than `limit` results survive.
-    fetch_limit = limit * (10 if plan.name_filter or admits_path or parsed.scope else 2)
+    post_filter = bool(plan.name_filter or admits_path or parsed.scope)
+    fetch_limit = limit * (10 if post_filter else 2)
 
     path_tokens = await path_pushdown_tokens(storage, col_name, prefix, parsed.file_pattern)
 
     # Rank exact matches by score before cutting them off, unless a filter the scan
     # does not know could then discard them all (see exact_match_search's rank=).
-    # Path constraints are applied inside the scan, before any match is counted.
+    # Paths and typed names are checked inside the scan before counting a match.
     rank_exact = not (parsed.scope or mode == "file")
     most_hits = 0  # of the searches in one round
 
@@ -467,6 +487,7 @@ async def search_codebase(  # noqa: PLR0913, PLR0915
                     query=plan.name_filter or plan.search_text,
                     limit=limit,
                     path_predicate=admits_path,
+                    result_predicate=_definition_filter(parsed),
                     rank=rank_exact,
                     **shared,
                     **options,
@@ -492,7 +513,7 @@ async def search_codebase(  # noqa: PLR0913, PLR0915
         semantic = _normalize_scores(counted(hits))
 
         if plan.name_filter:
-            matches = await exact(fetch_limit if mode == "file" else limit * 2)
+            matches = await exact(fetch_limit)
         elif not semantic or not sparse_preparation.indices:
             # The index knows no word of the query. It can still contain its text,
             # such as an operator, or a name that earlier releases did not index.
@@ -507,17 +528,22 @@ async def search_codebase(  # noqa: PLR0913, PLR0915
         most_hits = 0
         results = _apply_path_boost(await retrieve(path_tokens))
         results = _filter_by_parsed_query(results, parsed, prefix)
+        if mode == "file":
+            results = await storage.rollup_files(col_name, results)
+            if len(results) < limit and most_hits >= fetch_limit:
+                # A segmented file must not consume the distinct-file result budget.
+                fetch_limit *= 2
+                continue
+        elif post_filter:
+            larger = filter_retry_limit(fetch_limit, most_hits, len(results), limit)
+            if larger is not None:
+                fetch_limit = larger
+                continue
         # Retry token pushdown without the heuristic if post-filtering finds no match.
         if not results and path_tokens:
             path_tokens = []
             continue
-        if mode != "file":
-            break
-        results = await storage.rollup_files(col_name, results)
-        if len(results) >= limit or most_hits < fetch_limit:
-            break
-        # A segmented file must not consume the entire distinct-file result budget.
-        fetch_limit *= 2
+        break
 
     # Normalize scores to 0-1 range for consistent interpretation
     return _normalize_scores(results[:limit])

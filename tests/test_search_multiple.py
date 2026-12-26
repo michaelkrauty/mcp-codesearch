@@ -217,6 +217,16 @@ async def test_global_ranking_merges_and_tags_sources(tmp_path):
     assert out.index("gamma") < out.index("beta")
 
 
+@pytest.mark.parametrize("global_ranking", [True, False])
+async def test_text_says_when_a_multi_search_is_truncated(global_ranking, tmp_path):
+    a, b = _two_codebases(tmp_path)
+    hit = _result("f.py")
+    search = AsyncMock(return_value=SearchResponse(results=[hit], truncated=True))
+    with _boundaries(search=search, search_codebase=AsyncMock(return_value=[hit])):
+        out = await code_search("q", paths=[a, b], global_ranking=global_ranking, limit=1)
+    assert out.count("increase limit") == (1 if global_ranking else 2)
+
+
 async def test_global_ranking_dedupes_nested_codebase(tmp_path):
     """The same physical file indexed under a parent and a nested repo collapses to one."""
     parent = tmp_path / "parent"
@@ -236,6 +246,30 @@ async def test_global_ranking_dedupes_nested_codebase(tmp_path):
             output_format="json",
         )
     assert len(json.loads(out)["results"]) == 1  # deduped: parent/sub/x.py appears once
+
+
+async def test_global_file_ranking_dedupes_different_winning_spans(tmp_path):
+    parent = tmp_path / "repo"
+    nested = parent / "nested"
+    nested.mkdir(parents=True)
+
+    async def search_codebase(codebase_path, **kwargs):
+        if codebase_path == str(nested):
+            return [_result("a.py", point_type="file", start_byte=100)]
+        return [_result("nested/a.py", point_type="file", start_byte=0)]
+
+    with _boundaries(search_codebase=AsyncMock(side_effect=search_codebase)):
+        out = await code_search(
+            "q",
+            paths=[str(parent), str(nested)],
+            mode="file",
+            limit=1,
+            global_ranking=True,
+            output_format="json",
+        )
+    data = json.loads(out)
+    assert not data["truncated"]
+    assert data["results"][0]["rrf_score"] == round(2 / 61, 6)
 
 
 async def test_global_ranking_keeps_segments_that_share_a_line(tmp_path):

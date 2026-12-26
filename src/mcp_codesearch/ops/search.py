@@ -230,7 +230,10 @@ def _global_key(sourced: _SourcedResult) -> tuple[object, ...]:
     file under two collections; keying on the absolute file location and span collapses
     those into a single fused entry.
     """
-    return (str(Path(sourced.section.path) / sourced.result.path), *sourced.result.span)
+    result = sourced.result
+    file = str(Path(sourced.section.path) / result.path)
+    # File rollup retains the winning chunk's span, which can differ across indexes.
+    return (file, "file") if result.point_type == "file" else (file, *result.span)
 
 
 async def _search_globally(

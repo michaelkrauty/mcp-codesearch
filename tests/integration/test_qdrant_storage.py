@@ -1,6 +1,7 @@
 """Integration tests for QdrantStorage with real Qdrant."""
 
 import re
+import socket
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -24,10 +25,13 @@ class TestQdrantStorageConnection:
 
     async def test_connection_error(self):
         """Connection error on invalid URL."""
-        storage = QdrantStorage(url="http://localhost:9999")
-        with pytest.raises(QdrantConnectionError):
-            await storage.collection_exists("test")
-        await storage.close()
+        # Reserve a port without listening, rather than guessing one is free.
+        with socket.socket() as closed:
+            closed.bind(("127.0.0.1", 0))
+            storage = QdrantStorage(url=f"http://127.0.0.1:{closed.getsockname()[1]}")
+            with pytest.raises(QdrantConnectionError):
+                await storage.collection_exists("test")
+            await storage.close()
 
 
 @requires_qdrant

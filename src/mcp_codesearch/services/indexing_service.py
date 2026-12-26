@@ -35,7 +35,7 @@ from vector_core.embeddings.identity import EmbeddingIdentity
 from mcp_codesearch.indexer.change_detect import ChangeSet, detect_changes_fast
 from mcp_codesearch.indexer.chunker import (
     build_chunk_vocabulary_text,
-    chunk_file,
+    chunk_file_with_policy,
     generate_file_summary,
 )
 from mcp_codesearch.indexer.discovery import (
@@ -164,6 +164,7 @@ class PreparedFile(BaseModel):
     file_info: FileInfo
     chunks: list[Chunk]
     summary: str
+    chunk_policy: str | None = None
     chunk_embedding_texts: list[str] = []  # Pre-computed embedding texts for chunks
     chunk_vocabulary_texts: list[str] = []
 
@@ -1236,7 +1237,7 @@ class IndexingService:
 
         for f in files:
             try:
-                chunks = chunk_file(f.content, f.language)
+                chunks, chunk_policy = chunk_file_with_policy(f.content, f.language)
                 summary = generate_file_summary(f.content, chunks, f.language)
                 summary_spans = self._embedder.split_text(summary, role="document")
                 summary = summary_spans[0].text if summary_spans else ""
@@ -1266,6 +1267,7 @@ class IndexingService:
                     file_info=f,
                     chunks=chunks,
                     summary=summary,
+                    chunk_policy=chunk_policy,
                     chunk_embedding_texts=chunk_texts,
                     chunk_vocabulary_texts=chunk_vocabulary_texts,
                 )
@@ -1288,6 +1290,7 @@ class IndexingService:
             byte_offset = chunk.start_byte
             line = chunk.start_line
             for span in spans:
+                next_line = line + span.text.count("\n")
                 end_byte = (
                     byte_offset + len(span.text.encode("utf-8"))
                     if byte_offset is not None and chunk.source_coverage
@@ -1299,7 +1302,7 @@ class IndexingService:
                             "content": span.text,
                             "start_line": line if chunk.source_coverage else chunk.start_line,
                             "end_line": (
-                                line + span.text.count("\n")
+                                next_line - int(span.text.rstrip(" \t").endswith("\n"))
                                 if chunk.source_coverage
                                 else chunk.end_line
                             ),
@@ -1309,7 +1312,7 @@ class IndexingService:
                     )
                 )
                 byte_offset = end_byte
-                line += span.text.count("\n")
+                line = next_line
         return result
 
     async def _process_batch(
@@ -1432,14 +1435,7 @@ class IndexingService:
             # The file point is the completion marker used by fast change
             # detection. Write it after all of that file's chunks so a legacy
             # process crash cannot make a partial file appear complete.
-            points.append(
-                self._build_file_point(
-                    file_info,
-                    prepared.summary,
-                    file_dense_vec,
-                    file_sparse_vec,
-                )
-            )
+            points.append(self._build_file_point(prepared, file_dense_vec, file_sparse_vec))
         return points, chunk_count
 
     async def _collect_removed_tokens(
@@ -1487,12 +1483,12 @@ class IndexingService:
 
     def _build_file_point(
         self,
-        file_info: FileInfo,
-        summary: str,
+        prepared: PreparedFile,
         dense_vec: list[float],
         sparse_vec: SparseVector,
     ) -> PointStruct:
         """Build a Qdrant point for a file-level entry."""
+        file_info = prepared.file_info
         return PointStruct(
             id=self._storage._point_id("file", file_info.rel_path),
             vector={
@@ -1505,7 +1501,8 @@ class IndexingService:
                 "abs_path": str(file_info.path),
                 "language": file_info.language,
                 "file_hash": file_info.content_hash,
-                "summary": summary,
+                "chunk_policy": prepared.chunk_policy,
+                "summary": prepared.summary,
                 "line_count": file_info.line_count,
                 "size_bytes": file_info.size_bytes,
                 "mtime": file_info.mtime,

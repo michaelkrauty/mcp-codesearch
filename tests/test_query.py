@@ -421,6 +421,28 @@ class TestSearchCodebase:
         storage.hybrid_search.assert_not_called()
         assert len(found) == 1
 
+    async def test_exact_phrase_preserves_quotes_and_ignores_inline_filters(self):
+        text = 'use path:src and "fn:f"'
+        found, storage = await self._search(f'\t"{text}"\n', exact=[self._hit("readme.md")])
+        assert storage.exact_match_search.await_args.kwargs["query"] == text
+        assert [r.path for r in found] == ["readme.md"]
+
+    @pytest.mark.parametrize(
+        ("query", "expected"),
+        [
+            ("fn:Widget", "method"),
+            ("class:Widget", "struct"),
+            ("type:Widget scope:impl", "struct"),
+        ],
+    )
+    async def test_name_filters_respect_the_kind_of_definition(self, query, expected):
+        hits = [
+            self._hit(f"{kind}.py", name="Widget", chunk_type=kind) for kind in ("method", "struct")
+        ]
+        found, storage = await self._search(query, exact=hits)
+        assert [r.chunk_type for r in found] == [expected]
+        assert storage.exact_match_search.await_args.kwargs["mode"] == "chunk"
+
     async def test_name_with_text_merges_both_searches(self):
         found, storage = await self._search(
             "fn:validate input data",
@@ -549,6 +571,7 @@ class TestPathFilter:
         admits = path_filter(ParsedQuery(text="", path_prefix="src/mcp"))
         assert admits("src/mcpx/a.py") and admits("lib/src/mcp_x/a.py")
         assert not admits("src/lib/mcp/a.py") and not admits("mysrc/mcp/a.py")
+        assert not admits("src/mcp.py")
 
     def test_every_constraint_must_hold(self):
         parsed = ParsedQuery(text="", path_prefix="app", file_pattern="*.py", exclude_paths=["gen"])
@@ -773,6 +796,26 @@ class TestScopeFetchLimitWidening:
         vocab = MagicMock()
         vocab.vectorize_query.return_value = MagicMock(indices=[0], values=[1.0])
         return storage, embedder, vocab
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("operator", ["scope:impl", "path:src", "file:main.py"])
+    async def test_post_filter_does_not_hide_matches_below_a_full_pool(self, operator):
+        storage, embedder, vocab = self._mocks()
+        storage._ensure_text_indexes = AsyncMock(return_value=True)
+        paths = [f"tests/test_main_{i}.py" for i in range(22)]
+        paths += ["src/main.py", "lib/src/main.py"]
+
+        async def retrieve(limit, **options):
+            return [TestSearchCodebase._hit(path) for path in paths[:limit]]
+
+        storage.hybrid_search.side_effect = retrieve
+        found = await search_codebase(
+            f"retry logic {operator}", "/test", storage, embedder, vocab, limit=2
+        )
+        assert {r.path for r in found} == {"src/main.py", "lib/src/main.py"}
+        embedder.embed_single_cached.assert_awaited_once()
+        if operator.startswith("file:"):
+            assert all(c.kwargs["path_text_tokens"] for c in storage.hybrid_search.await_args_list)
 
     @pytest.mark.asyncio
     async def test_scope_only_query_widens_fetch_limit(self):
