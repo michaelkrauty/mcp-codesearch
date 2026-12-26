@@ -17,6 +17,15 @@ CHUNK_POLICIES = {"markdown": "markdown-sections-v1", "csharp": "csharp-ast-v1"}
 _FENCE_OPEN = re.compile(r"(?: {0,3}|( {0,3}(?:[-+*]|[0-9]{1,9}[.)])[ \t]{1,4}))(`{3,}|~{3,})(.*)")
 
 
+# YAML between two lines of dashes at the top. A key has to come first, as a
+# thematic break can start a document too.
+_FRONT_MATTER = re.compile(
+    r"---[ \t\r]*\n(?:[ \t\r]*(?:#[^\n]*)?\n)*"
+    r"[\"']?[\w.-]+[\"']?[ \t]*:(?=\s).*?^(?:---|\.\.\.)[ \t\r]*$",
+    re.M | re.S,
+)
+
+
 def build_chunk_vocabulary_text(content: str, imports: list[str] | None) -> str:
     """Add imports to chunk content for embedding or vocabulary accounting."""
     if imports:
@@ -30,12 +39,17 @@ def _markdown_headings(content: str) -> Iterator[tuple[int, str | None]]:
     fence = ""
     list_indent = ""
     first_content = None
-    for index, raw in enumerate(content.removeprefix("\ufeff").split("\n")):
+    content = content.removeprefix("\ufeff")
+    front_matter = _FRONT_MATTER.match(content)
+    body_start = front_matter[0].count("\n") + 1 if front_matter else 0
+    for index, raw in enumerate(content.split("\n")):
         line = raw.rstrip(" \t\r")
         if not line:
             continue
         if first_content is None:
             first_content = index
+        if index < body_start:
+            continue
         if fence:
             # Measure closing indentation relative to the enclosing list item.
             body = line.expandtabs(4) if list_indent else line
@@ -375,11 +389,12 @@ def _extract_imports(content: str, language: str) -> list[str]:
             if module and module not in imports:
                 imports.append(module)
     elif language == "go":
-        # Go: import "X" or import ( "X" "Y" )
-        for match in re.finditer(r'"([^"]+)"', content[:1000]):  # Check first 1000 chars
-            full_module = match.group(1)
-            parts = full_module.split("/")
-            module = parts[-1] if parts else full_module  # Get package name
+        # Go: import "X" or import ( "X" "Y" ). Only comments and the package
+        # clause can precede imports, and no other declaration can.
+        code = re.sub(r"//[^\n]*|/\*.*?(?:\*/|\Z)", "", content, flags=re.S)
+        header = re.split(r"^(?:func|type|var|const)\b", code, maxsplit=1, flags=re.M)[0]
+        for path in re.findall(r'["`]([^"`\n]+)["`]', header):
+            module = path.rpartition("/")[2]  # Get package name
             if module and module not in imports:
                 imports.append(module)
 
@@ -424,7 +439,8 @@ def generate_file_summary(content: str, chunks: list[Chunk], language: str) -> s
     }
     definitions = []
     for chunk in chunks:
-        if chunk.name and chunk.context is None:  # Top-level only
+        # Top-level only, which every definition in Go is, even a method.
+        if chunk.name and (chunk.context is None or language == "go"):
             type_abbrev = TYPE_ABBREV.get(chunk.chunk_type, chunk.chunk_type[:3])
             definition = f"{type_abbrev}:{chunk.name}"
             if definition not in definitions:

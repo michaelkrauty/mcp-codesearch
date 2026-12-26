@@ -539,3 +539,42 @@ class TestMergeSmallChunks:
         assert len(result) == 2
         assert result[0].chunk_type == "block"
         assert result[1].chunk_type == "function"
+
+
+@pytest.mark.parametrize(
+    ("source", "expected"),
+    [
+        ('import "fmt"\nfunc main() { fmt.Println("hello") }\n', ["fmt"]),
+        ('import ("os"; y "gopkg.in/yaml.v3")\nvar s = "text"\n', ["os", "yaml.v3"]),
+        (
+            '// Package p has "quotes".\n/*\ntype "x"\n*/\nimport (\n\t// was "old/pkg" (moved)\n'
+            '\t_ "net/http"\n)\nimport `errors`\nconst glob = "/*"\n',
+            ["http", "errors"],
+        ),
+        ("import (\n" + "".join(f'\t"x/{"y" * 100}/p{i}"\n' for i in range(14)) + ")\n",
+         [f"p{i}" for i in range(14)]),
+        ('func f() string { return "a" }\n', []),
+    ],
+)
+def test_go_imports_are_not_other_strings(source, expected):
+    assert _extract_imports("package main\n\n" + source, "go") == expected
+
+
+@pytest.mark.parametrize("newline", ["\n", "\r\n"])
+@pytest.mark.parametrize("end", ["---", "..."])
+def test_comments_in_front_matter_are_not_headings(newline, end):
+    lines = ["---", "# comment", "", "title: Doc", "# another", end, "", "# Title", "Body.", ""]
+    chunks = chunk_file(newline.join(lines), "markdown")
+    assert [(c.name, c.start_line) for c in chunks] == [(None, 1), ("Title", 8)]
+
+
+@pytest.mark.parametrize(
+    "source",
+    [
+        "---\n# One\ntext\n\n---\n# Two\n",
+        "---\ntitle: x\n# One\n# Two\n",
+        "\n---\n# One\na: b\n---\n# Two\n",
+    ],
+)
+def test_headings_after_a_thematic_break_are_kept(source):
+    assert {"One", "Two"} <= {c.name for c in chunk_file(source, "markdown")}

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import re
 import threading
 from collections.abc import Iterator
 from itertools import pairwise
@@ -262,14 +263,43 @@ def _csharp_fields(node: Any, source: bytes, context: str | None) -> Iterator[Ch
         for variable in declaration.named_children
         if variable.type == "variable_declarator"
     ]
+    ends = [variable.start_byte for variable in variables[1:]]
+    return _partition(node, source, context, variables, ends)
+
+
+def _go_types(node: Any, source: bytes, context: str | None) -> Iterator[Chunk]:
+    """Partition a type declaration, keeping the comments on a type with it."""
+    types = [child for child in node.named_children if child.type in ("type_spec", "type_alias")]
+    ends = []
+    for spec, following in pairwise(types):
+        # A comment after a type on its last line belongs to it, one on a later line does not.
+        newline = source.find(b"\n", spec.end_byte, following.start_byte)
+        end = newline if newline != -1 else following.start_byte
+        while source[end : end + 1].isspace():
+            end += 1
+        ends.append(end)
+    return _partition(node, source, context, types, ends)
+
+
+def _go_receiver(node: Any, source: bytes) -> list[str]:
+    """The type that a Go method belongs to, as context. Nothing else has a receiver."""
+    receiver = node.child_by_field_name("receiver")
+    text = source[receiver.start_byte : receiver.end_byte].decode() if receiver else ""
+    match = re.search(r"(\w+)\s*(?:\[[^]]*\]\s*)?,?\s*\)$", text)
+    return [f"type:{match[1]}"] if match else []
+
+
+def _partition(
+    node: Any, source: bytes, context: str | None, parts: list[Any], ends: list[int]
+) -> Iterator[Chunk]:
+    """Split a declaration of several names after each of them, without gaps."""
     start, line = node.start_byte, node.start_point.row + 1
-    for variable, following in pairwise([*variables, None]):
-        end = following.start_byte if following else node.end_byte
+    for part, end in zip(parts, [*ends, node.end_byte], strict=False):
         text = source[start:end].decode()
         yield Chunk(
             content=text,
-            chunk_type=_CSHARP_TYPES[node.type],
-            name=_get_node_name(variable, source),
+            chunk_type=_node_to_chunk_type(node.type),
+            name=_get_node_name(part, source),
             start_line=line,
             end_line=line + text.count("\n") - int(text.endswith("\n")),
             context=context,
@@ -277,6 +307,14 @@ def _csharp_fields(node: Any, source: bytes, context: str | None) -> Iterator[Ch
             end_byte=end,
         )
         start, line = end, line + text.count("\n")
+
+
+# Declarations that can define several names. Each is a definition in one language only.
+_SPLIT_DECLARATIONS = {
+    "field_declaration": _csharp_fields,
+    "event_field_declaration": _csharp_fields,
+    "type_declaration": _go_types,
+}
 
 
 def _node_to_chunk_type(node_type: str) -> str:  # noqa: PLR0911
@@ -480,9 +518,9 @@ def try_chunk_with_treesitter(content: str, language: str) -> list[Chunk] | None
                 stack.append((child, context_parts))
             continue
 
-        full_context = _build_context_path(context_parts)
-        if language == "csharp" and node.type in ("field_declaration", "event_field_declaration"):
-            chunks.extend(_csharp_fields(node, source, full_context))
+        full_context = _build_context_path(context_parts + _go_receiver(node, source))
+        if split := _SPLIT_DECLARATIONS.get(node.type):
+            chunks.extend(split(node, source, full_context))
             continue
         # Handle decorated definitions (Python). The wrapper node carries the
         # decorators, but the type and container decisions, the overview

@@ -6,7 +6,7 @@ import pytest
 from tree_sitter_language_pack import get_parser
 
 from mcp_codesearch.indexer import treesitter
-from mcp_codesearch.indexer.chunker import chunk_file
+from mcp_codesearch.indexer.chunker import chunk_file, generate_file_summary
 from mcp_codesearch.indexer.treesitter import (
     DEFINITION_TYPES,
     LANGUAGE_MAP,
@@ -927,3 +927,55 @@ class TestNamedReturnTypeExtraction:
         names = {c.name for c in chunks}
         assert "Bar" in names
         assert "Foo::Bar" not in names
+
+
+GO_TYPES = """package main
+
+type Pool struct {
+	Max int
+}
+
+type (
+	// Job is a unit of work.
+	Job struct{ ID int } // queued
+
+	// Runner runs jobs.
+	Runner interface{ Run(Job) }
+	Name = string
+	List[T any] []T
+)
+
+type ID string
+
+func (p *Pool) Reset() {}
+func (List[T]) Len() int { return 0 }
+func New() *Pool { return nil }
+"""
+
+
+def test_go_types_are_named_one_by_one():
+    types = [c for c in chunk_file(GO_TYPES, "go") if c.chunk_type == "type"]
+    assert [c.name for c in types] == ["Pool", "Job", "Runner", "Name", "List", "ID"]
+    job, runner = types[1:3]
+    assert job.content.startswith("type (") and job.content.rstrip().endswith("// queued")
+    assert runner.content.startswith("// Runner runs jobs.\n\tRunner interface")
+    lines = GO_TYPES.splitlines()
+    assert lines[runner.start_line - 1].strip() == "// Runner runs jobs."
+    source = GO_TYPES.encode()
+    assert all(source[c.start_byte : c.end_byte].decode() == c.content for c in types)
+
+
+def test_go_methods_know_their_type():
+    chunks = chunk_file(GO_TYPES, "go")
+    methods = {c.name: c.context for c in chunks if c.chunk_type == "function"}
+    assert methods == {"Reset": "type:Pool", "Len": "type:List", "New": None}
+    summary = generate_file_summary(GO_TYPES, chunks, "go")
+    assert "type:Pool, type:Job, type:Runner" in summary and "fn:Reset" in summary
+
+
+def test_several_go_types_on_one_line():
+    chunks = chunk_file("package p\ntype (A int; B int)\ntype ()\n", "go")
+    assert [(c.name, c.content) for c in chunks if c.name] == [
+        ("A", "type (A int; "),
+        ("B", "B int)"),
+    ]
