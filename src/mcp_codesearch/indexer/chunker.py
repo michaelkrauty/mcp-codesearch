@@ -8,7 +8,7 @@ from itertools import pairwise
 
 from mcp_codesearch.settings import settings
 
-from .treesitter import Chunk, try_chunk_with_treesitter
+from .treesitter import Chunk, parse_source, try_chunk_with_treesitter
 
 # File-local policies, independent of the collection's embedding identity.
 # An absent marker remains current for languages not listed here.
@@ -17,13 +17,25 @@ CHUNK_POLICIES = {"markdown": "markdown-sections-v1", "csharp": "csharp-ast-v1"}
 _FENCE_OPEN = re.compile(r"(?: {0,3}|( {0,3}(?:[-+*]|[0-9]{1,9}[.)])[ \t]{1,4}))(`{3,}|~{3,})(.*)")
 
 
-# YAML between two lines of dashes at the top. A key has to come first, as a
-# thematic break can start a document too.
-_FRONT_MATTER = re.compile(
-    r"---[ \t\r]*\n(?:[ \t\r]*(?:#[^\n]*)?\n)*"
-    r"[\"']?[\w.-]+[\"']?[ \t]*:(?=\s).*?^(?:---|\.\.\.)[ \t\r]*$",
-    re.M | re.S,
-)
+_FRONT_MATTER = re.compile(r"---[ \t\r]*\n(.*?)^(?:---|\.\.\.)[ \t\r]*$", re.M | re.S)
+
+
+def _front_matter_lines(content: str) -> int:
+    """Count the lines of front matter, a YAML mapping between lines of dashes at the top.
+
+    Anything else there is Markdown, as a thematic break can start a document too.
+    """
+    match = _FRONT_MATTER.match(content)
+    root = parse_source(match[1].encode(), "yaml") if match else None
+    if match is None or root is None or root.has_error:
+        return 0
+    values = [value for document in root.named_children for value in document.named_children]
+    is_mapping = any(
+        node.type in ("block_mapping", "flow_mapping")
+        for value in values
+        for node in value.named_children
+    )
+    return match[0].count("\n") + 1 if is_mapping else 0
 
 
 def build_chunk_vocabulary_text(content: str, imports: list[str] | None) -> str:
@@ -40,8 +52,7 @@ def _markdown_headings(content: str) -> Iterator[tuple[int, str | None]]:
     list_indent = ""
     first_content = None
     content = content.removeprefix("\ufeff")
-    front_matter = _FRONT_MATTER.match(content)
-    body_start = front_matter[0].count("\n") + 1 if front_matter else 0
+    body_start = _front_matter_lines(content)
     for index, raw in enumerate(content.split("\n")):
         line = raw.rstrip(" \t\r")
         if not line:
@@ -389,11 +400,18 @@ def _extract_imports(content: str, language: str) -> list[str]:
             if module and module not in imports:
                 imports.append(module)
     elif language == "go":
-        # Go: import "X" or import ( "X" "Y" ). Only comments and the package
-        # clause can precede imports, and no other declaration can.
-        code = re.sub(r"//[^\n]*|/\*.*?(?:\*/|\Z)", "", content, flags=re.S)
-        header = re.split(r"^\s*(?:func|type|var|const)\b", code, maxsplit=1, flags=re.M)[0]
-        for path in re.findall(r'["`]([^"`\n]+)["`]', header):
+        # Go: import "X" or import ( "X" "Y" ), only at the top level
+        root = parse_source(content.encode(), "go")
+        specs = [
+            spec
+            for node in (root.named_children if root else ())
+            if node.type == "import_declaration"
+            for child in node.named_children
+            for spec in (child.named_children if child.type == "import_spec_list" else [child])
+            if spec.type == "import_spec"
+        ]
+        for spec in specs:
+            path = spec.child_by_field_name("path").text.decode().strip('"`')
             module = path.rpartition("/")[2]  # Get package name
             if module and module not in imports:
                 imports.append(module)

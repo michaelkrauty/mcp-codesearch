@@ -555,6 +555,7 @@ class TestMergeSmallChunks:
          [f"p{i}" for i in range(14)]),
         ('func f() string { return "a" }\n', []),
         ('/* f */ func f() string { return "a" }\n', []),
+        ('import "fmt"; const M = "not/imported"\n', ["fmt"]),
     ],
 )
 def test_go_imports_are_not_other_strings(source, expected):
@@ -570,8 +571,18 @@ def test_comments_in_front_matter_are_not_headings(newline, end):
 
 
 @pytest.mark.parametrize(
+    "key",
+    ['"page title": Doc', "  title: Doc", "page title: Doc", "{title: Doc}", "a: |\n  # text"],
+)
+def test_front_matter_is_any_mapping(key):
+    chunks = chunk_file(f"---\n{key}\n# comment\n---\n# Title\n", "markdown")
+    assert {c.name for c in chunks} == {None, "Title"}
+
+
+@pytest.mark.parametrize(
     "source",
     [
+        "---\nNote: a word\n\nof text\n# One\n---\n# Two\n",
         "---\n# One\ntext\n\n---\n# Two\n",
         "---\ntitle: x\n# One\n# Two\n",
         "\n---\n# One\na: b\n---\n# Two\n",

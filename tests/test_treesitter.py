@@ -980,3 +980,21 @@ def test_several_go_types_on_one_line():
         ("A", "type (A int; "),
         ("B", "B int)"),
     ]
+
+
+def test_go_type_keeps_a_trailing_comment_of_several_lines():
+    source = "package p\ntype (\n\tA int /* about\n\tA */ // more\n\t// B is next.\n\tB int\n)\n"
+    chunks = [c for c in chunk_file(source, "go") if c.name]
+    assert [(c.name, c.content) for c in chunks] == [
+        ("A", "type (\n\tA int /* about\n\tA */ // more\n"),
+        ("B", "\t// B is next.\n\tB int\n)\n"),
+    ]
+
+
+@pytest.mark.parametrize(
+    "receiver",
+    ["p *Pool /*c*/", "p (*Pool)", "*(Pool[K, V])", "p *Pool /*c*/ [T]", "p /*c*/ * /*d*/ Pool,"],
+)
+def test_go_receiver_forms(receiver):
+    chunks = chunk_file(f"package p\nfunc ({receiver}) Get() {{}}\n", "go")
+    assert [c.context for c in chunks if c.name == "Get"] == ["type:Pool"]
