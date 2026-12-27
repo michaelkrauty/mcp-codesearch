@@ -147,6 +147,7 @@ class ParsedQuery(BaseModel):
     """Parsed query with extracted structured components."""
 
     text: str  # Remaining natural language text
+    phrase: str | None = None  # Content of a quoted phrase, to be matched exactly
     function_name: str | None = None
     class_name: str | None = None
     file_pattern: str | None = None
@@ -282,15 +283,29 @@ def expand_synonyms(
     return "".join(result_parts)
 
 
-def quoted_phrase(query: str) -> str | None:
-    """Remove just the outer quotes of a whole-query literal.
+# From a quote that starts a word to the first one that ends a word and leaves an
+# even number of quotes in between, so that those of a string literal are inside.
+_QUOTED = re.compile(r'(?<!\S)"[^"]*(?:"[^"]*"[^"]*)*?"(?!\S)')
 
-    It can contain quotes, but not one that ends it early, as in ``"a" and "b"``.
+
+def quoted_phrases(query: str) -> tuple[list[str], str]:
+    """Return the quoted phrases of a query and its filters, if it has nothing else.
+
+    Only a phrase that starts with a word can follow another. Otherwise, the quotes
+    in between are part of one phrase, as in ``"join(" ")"``. A query that starts and
+    ends with a quote is always literal.
     """
-    text = query.strip()
-    if len(text) < 2 or text[0] != '"' or text[-1] != '"':
-        return None
-    return None if re.match(r'[^"]*"\s', text[1:-1]) else text[1:-1]
+    query = query.strip()
+    parts = list(_QUOTED.finditer(query))
+    only_filters = bool(parts) and not _parse_filters(_QUOTED.sub("", query)).text
+    if only_filters and len(parts) > 1 and all(re.match(r'"\w', p[0]) for p in parts[1:]):
+        return [p[0][1:-1] for p in parts], _QUOTED.sub("", query)
+    if len(query) > 1 and query[0] == query[-1] == '"':
+        return [query[1:-1]], ""
+    if only_filters:
+        start, end = parts[0].start(), parts[-1].end()
+        return [query[start + 1 : end - 1]], query[:start] + query[end:]
+    return [], query
 
 
 # C# indexes the full operator name, including checked and conversion targets.
@@ -322,15 +337,17 @@ def parse_query(query: str) -> ParsedQuery:
     Example: "function:processData error handling"
            -> ParsedQuery(text="error handling", function_name="processData")
     """
+    phrases, filters = quoted_phrases(query)
+    result = _parse_filters(filters)
+    if phrases:
+        result.phrase = '" "'.join(phrases)
+        result.text = f'"{result.phrase}"'
+    return result
+
+
+def _parse_filters(query: str) -> ParsedQuery:
+    """Take the filters out of a query without regard to quotes."""
     result = ParsedQuery(text=query)
-    if quoted_phrase(query) is not None:
-        return result
-    quoted = re.search(r'(?<!\S)".*"(?!\S)', query, re.S)
-    if quoted and quoted_phrase(quoted[0]) is not None:
-        filters = parse_query(query[: quoted.start()] + query[quoted.end() :])
-        if not filters.text:
-            filters.text = quoted[0]
-            return filters
     remaining = query
 
     # Operators start a token. A word boundary alone also matches inside code

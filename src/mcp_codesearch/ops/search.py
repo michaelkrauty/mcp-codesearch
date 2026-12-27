@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import asyncio
 import logging
-import re
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Literal
@@ -32,7 +31,7 @@ from mcp_codesearch.ops.models import (
     SearchOpResult,
 )
 from mcp_codesearch.search import query as search_query
-from mcp_codesearch.search.preprocess import parse_query, quoted_phrase
+from mcp_codesearch.search.preprocess import parse_query, quoted_phrases
 from mcp_codesearch.services.search_service import SearchQuery
 
 if TYPE_CHECKING:
@@ -61,7 +60,7 @@ def _check_query(query: str) -> None:
             "reconnection', or name it: fn:parse, class:Config, 'auth path:src -path:test'.",
             "invalid_input",
         )
-    if quoted_phrase(text) is None and re.fullmatch(r'\s*"[^"]*"(?:\s+"[^"]*")+\s*', text):
+    if len(quoted_phrases(query)[0]) > 1:
         raise OpError(
             "only one quoted phrase can be matched exactly. Search for each on its own, or "
             "leave out the quotes to search by meaning.",

@@ -178,7 +178,7 @@ code_search('"exact function name"')
 code_search('"exact function name" path:src file:*.py')
 ```
 
-A query of one word also looks up what is defined under that name, and puts it first. Use `fn:NAME` or `class:NAME` to restrict named results to functions and methods or to types. Inside a quoted phrase, even `path:src` or `fn:run` is literal text. Quotes among other words do not ask for an exact match, and a query of several quoted phrases is an error.
+A query of one word also looks up what is defined under that name, and puts it first. Use `fn:NAME` or `class:NAME` to restrict named results to functions and methods or to types. Inside a quoted phrase, even `path:src` or `fn:run` is literal text. A phrase can contain quotes, and a query that starts and ends with one is a single phrase: `"join(" ")"` finds `join(" ")`. Several phrases side by side, such as `"first" "second"`, are an error. Quotes among other words do not ask for an exact match.
 
 The language filter (`-l`, `language`) takes a name or a file extension in any case, such as `typescript`, `ts` or `tsx`. An unknown one is an error that lists the languages.
 

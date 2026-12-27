@@ -18,6 +18,7 @@ from vector_core import EmbeddingServiceError
 from vector_core.storage.qdrant import QdrantConnectionError
 
 from mcp_codesearch.cli import build_parser, route_argv
+from mcp_codesearch.indexer.chunker import chunk_file
 from mcp_codesearch.ops import collections as ops_collections
 from mcp_codesearch.ops import indexing as ops_indexing
 from mcp_codesearch.ops import search as ops_search
@@ -1143,7 +1144,9 @@ async def test_search_rejects_empty_quotes(query, tmp_path):
         await ops_search.run_code_search(query, str(tmp_path), deps=_untouchable_deps())
 
 
-@pytest.mark.parametrize("query", ['"a b" "c"', '"a" path:src "b"'])
+@pytest.mark.parametrize(
+    "query", ['"a b" "c"', '"a" path:src "b"', '"a path:src" "b"', '"f("a")" "b"']
+)
 async def test_search_rejects_several_phrases(query, tmp_path):
     with pytest.raises(OpError, match="only one quoted phrase") as exc:
         await ops_search.run_code_search(query, str(tmp_path), deps=_untouchable_deps())
@@ -1211,3 +1214,19 @@ async def test_similar_leaves_out_the_source_file_or_the_chunks_of_a_snippet(tmp
     assert len(await similar(source=tmp_path / "own.py", exclude_self=False)) == 4
     await similar(language="PY")
     assert storage.hybrid_search.await_args.kwargs["language"] == "python"
+
+
+@pytest.mark.parametrize("newline", ["\n", "\r\n"])
+async def test_similar_leaves_out_every_chunk_of_a_large_class(newline, tmp_path):
+    lines = ["class Big:", '    """Doc."""', "    def f(self):", *["        work()"] * 60, ""]
+    code = newline.join(lines)
+    chunks = chunk_file(code, "python")
+    assert "class_overview" in {c.chunk_type for c in chunks}
+    hits = [_result("big.py", content=c.content, chunk_type=c.chunk_type) for c in chunks]
+    other = _result("other.py", content="class Big: ...", chunk_type="class_overview")
+    storage = _storage()
+    storage.hybrid_search = AsyncMock(return_value=[*hits, other])
+    deps = _deps(storage=storage, embedder=_embedder())
+    for snippet in (code, "\n".join(lines)):
+        found = await ops_similar.run_find_similar(snippet, str(tmp_path), deps=deps)
+        assert [r.path for r in found.results] == ["other.py"]

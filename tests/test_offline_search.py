@@ -514,3 +514,30 @@ async def test_phrase_is_matched_exactly_within_the_filters(backend, repo):
     found = await _json(code_search, f"{query} -path:srcs", str(repo), mode="chunk", language="PY")
     assert [r["path"] for r in found["results"]] == ["src/net/retry.py"]
     assert (await _json(code_search, '"call backoff" path:src', str(repo)))["results"] == []
+
+
+async def test_only_direct_members_belong_to_a_class(backend, tmp_path):
+    root = tmp_path / "src"
+    root.mkdir()
+    (root / "pool.py").write_text(
+        "class Pool:\n    def Reset(self): ...\n    class Inner:\n        def Reset(self): ...\n"
+    )
+    (root / "Job.cs").write_text("class Job {\n  void Execute() {\n    void Local() { }\n  }\n}\n")
+    for query, lines in {
+        "fn:Reset class:Pool": [2],
+        "fn:Reset class:Inner": [4],
+        "fn:Execute class:Job": [2],
+        "fn:Local class:Job": [],
+    }.items():
+        found = await _json(code_search, query, str(root))
+        assert [r["start_line"] for r in found["results"]] == lines
+
+
+async def test_phrase_can_contain_a_quoted_space(backend, tmp_path):
+    root = tmp_path / "src"
+    root.mkdir()
+    (root / "a.py").write_text('def one():\n    return " "\n')
+    (root / "b.py").write_text('def two():\n    return "text"\n')
+    for query in ('"return " ""', '"return " "" file:*.py'):
+        found = await _json(code_search, query, str(root), mode="chunk")
+        assert [r["path"] for r in found["results"]] == ["a.py"]

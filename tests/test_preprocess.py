@@ -10,7 +10,7 @@ from mcp_codesearch.search.preprocess import (
     infer_language,
     parse_query,
     preprocess_query,
-    quoted_phrase,
+    quoted_phrases,
 )
 from mcp_codesearch.storage.qdrant import QdrantStorage
 
@@ -188,7 +188,7 @@ class TestParseQueryEdgeCases:
 
     def test_quoted_operators_are_literal(self):
         query = '"find fn:f class:T path:src -path:test file:*.py scope:function"'
-        assert parse_query(query) == ParsedQuery(text=query)
+        assert parse_query(query) == ParsedQuery(text=query, phrase=query[1:-1])
 
     def test_file_pattern_filter(self):
         """file:pattern is parsed (lines 304-305)."""
@@ -305,19 +305,35 @@ class TestQuotedPhrases:
             ('"a b"', "a b"),
             ('"say "hello" now"', 'say "hello" now'),
             ('"f("a", "b")"', 'f("a", "b")'),
+            ('"return " ""', 'return " "'),
+            ('"return " "" path:src', 'return " "'),
+            ('"join(" ")"', 'join(" ")'),
+            ('"concat("a" "b")"', 'concat("a" "b")'),
+            ('"a" and "b"', 'a" and "b'),
             ('"', None),
-            ('"a" "b"', None),
-            ('"a" and "b"', None),
             ('"a" b', None),
+            ('"a" and "b" path:src', None),
         ],
     )
     def test_quotes_must_enclose_the_whole_text(self, query, phrase):
-        assert quoted_phrase(query) == phrase
+        assert parse_query(query).phrase == phrase
+
+    @pytest.mark.parametrize(
+        ("query", "phrases"),
+        [
+            ('"first path:src" "second"', ["first path:src", "second"]),
+            ('"first" file:*.py "second path:src"', ["first", "second path:src"]),
+            ('"foo("a")" "bar"', ['foo("a")', "bar"]),
+        ],
+    )
+    def test_several_phrases(self, query, phrases):
+        assert quoted_phrases(query)[0] == phrases
 
     def test_filters_beside_a_phrase_apply(self):
         parsed = parse_query('fn:run -path:test "a path:b "c"" path:src file:*.py scope:impl')
         assert parsed == ParsedQuery(
             text='"a path:b "c""',
+            phrase='a path:b "c"',
             function_name="run",
             chunk_type="function",
             exclude_paths=["test"],

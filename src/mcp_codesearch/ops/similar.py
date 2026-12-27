@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+from functools import cache
 from pathlib import Path
 
 from vector_core import EmbeddingServiceError, validate_limit
 
+from mcp_codesearch.indexer.chunker import chunk_file
 from mcp_codesearch.ops._common import DEFAULT_DEPS, Deps, resolve_language, resolve_scope
 from mcp_codesearch.ops.indexing import ensure_index
 from mcp_codesearch.ops.models import OpError, ReferencesOpResult, SearchOpResult
@@ -68,12 +70,24 @@ async def run_find_similar(
     own_path = None
     if source is not None and (file := Path(source).resolve()).is_relative_to(scope.root):
         own_path = file.relative_to(scope.root).as_posix()
-    normalized = code.lower()
+
+    def normalize(text: str | None) -> str:
+        return (text or "").replace("\r\n", "\n").strip().lower()
+
+    normalized = normalize(code)
+
+    @cache
+    def overviews(language: str) -> set[str]:
+        """What the index has in place of the text of each large class in the code."""
+        chunks = chunk_file(code, language)
+        return {normalize(c.content) for c in chunks if c.chunk_type == "class_overview"}
 
     def is_self(result: SearchResult) -> bool:
         if own_path is not None:
             return result.path == own_path
-        content = (result.content or "").strip().lower()
+        content = normalize(result.content)
+        if result.chunk_type == "class_overview":
+            return content in overviews(result.language)
         return bool(content) and content in normalized
 
     async with indexing.consistent_read(

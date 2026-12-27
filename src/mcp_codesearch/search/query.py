@@ -31,7 +31,6 @@ from mcp_codesearch.search.preprocess import (
     ParsedQuery,
     file_pattern_pushdown_tokens,
     preprocess_query,
-    quoted_phrase,
 )
 from mcp_codesearch.settings import PATH_BOOST_MAX, PATH_BOOST_PATTERNS
 from mcp_codesearch.storage.qdrant import (
@@ -101,11 +100,11 @@ def _plan_query(query: str, parsed: ParsedQuery) -> QueryPlan:
     has_name_filter = bool(parsed.function_name or parsed.class_name)
     has_semantic_text = bool(parsed.text and parsed.text.strip())
 
-    if (phrase := quoted_phrase(parsed.text)) is not None:
+    if parsed.phrase is not None:
         # Exact phrase search - skip semantic, use exact match
         return QueryPlan(
             query_type=QueryType.EXACT_PHRASE,
-            search_text=phrase,
+            search_text=parsed.phrase,
             name_filter=None,
             skip_embedding=True,
         )
@@ -296,9 +295,9 @@ _DEFINITION_TYPES = {
 
 
 def _is_member(result: SearchResult, cls: str) -> bool:
-    """Whether a definition is inside of a class whose name contains ``cls``."""
-    enclosing = (part.partition(":") for part in (result.context or "").lower().split("."))
-    return any(kind in _DEFINITION_TYPES["class"] and cls in name for kind, _, name in enclosing)
+    """Whether a definition is directly inside of a class whose name contains ``cls``."""
+    kind, _, name = (result.context or "").lower().rpartition(".")[2].partition(":")
+    return kind in _DEFINITION_TYPES["class"] and cls in name
 
 
 def _definition_filter(parsed: ParsedQuery) -> Callable[[SearchResult], bool] | None:
