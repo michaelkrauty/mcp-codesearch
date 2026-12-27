@@ -554,6 +554,7 @@ class TestMergeSmallChunks:
         ("import (\n" + "".join(f'\t"x/{"y" * 100}/p{i}"\n' for i in range(14)) + ")\n",
          [f"p{i}" for i in range(14)]),
         ('func f() string { return "a" }\n', []),
+        ('/* f */ func f() string { return "a" }\n', []),
     ],
 )
 def test_go_imports_are_not_other_strings(source, expected):

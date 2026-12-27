@@ -148,9 +148,10 @@ def resolve_language(language: str | None) -> str | None:
     """Turn a language, an alias such as ``ts`` or an extension into the indexed name."""
     from mcp_codesearch.indexer.discovery import LANGUAGE_ALIASES  # noqa: PLC0415
 
-    name = (language or "").strip().lower().removeprefix(".")
-    if not name:
+    given = (language or "").strip().lower()
+    if not given:
         return None
+    name = given.removeprefix(".")
     known = sorted(set(LANGUAGE_ALIASES.values()))
     name = LANGUAGE_ALIASES.get(name, name)
     if name not in known:

@@ -1170,6 +1170,11 @@ def test_language_aliases(given, language):
     assert resolve_language(given) == language
 
 
+def test_a_lone_dot_is_no_language():
+    with pytest.raises(OpError, match="unknown language"):
+        resolve_language(".")
+
+
 async def test_every_operation_with_a_language_checks_it(tmp_path):
     root, options = str(tmp_path), {"language": "klingon", "deps": _untouchable_deps()}
     for operation in (

@@ -958,7 +958,8 @@ def test_go_types_are_named_one_by_one():
     assert [c.name for c in types] == ["Pool", "Job", "Runner", "Name", "List", "ID"]
     job, runner = types[1:3]
     assert job.content.startswith("type (") and job.content.rstrip().endswith("// queued")
-    assert runner.content.startswith("// Runner runs jobs.\n\tRunner interface")
+    assert runner.content.startswith("\t// Runner runs jobs.\n\tRunner interface")
+    assert job.end_line == runner.start_line - 1
     lines = GO_TYPES.splitlines()
     assert lines[runner.start_line - 1].strip() == "// Runner runs jobs."
     source = GO_TYPES.encode()

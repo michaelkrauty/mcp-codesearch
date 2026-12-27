@@ -392,7 +392,7 @@ def _extract_imports(content: str, language: str) -> list[str]:
         # Go: import "X" or import ( "X" "Y" ). Only comments and the package
         # clause can precede imports, and no other declaration can.
         code = re.sub(r"//[^\n]*|/\*.*?(?:\*/|\Z)", "", content, flags=re.S)
-        header = re.split(r"^(?:func|type|var|const)\b", code, maxsplit=1, flags=re.M)[0]
+        header = re.split(r"^\s*(?:func|type|var|const)\b", code, maxsplit=1, flags=re.M)[0]
         for path in re.findall(r'["`]([^"`\n]+)["`]', header):
             module = path.rpartition("/")[2]  # Get package name
             if module and module not in imports:

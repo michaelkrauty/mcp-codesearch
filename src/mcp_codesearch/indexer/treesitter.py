@@ -277,6 +277,9 @@ def _go_types(node: Any, source: bytes, context: str | None) -> Iterator[Chunk]:
         end = newline if newline != -1 else following.start_byte
         while source[end : end + 1].isspace():
             end += 1
+        if newline != -1:
+            # The indentation of the next line belongs to what follows.
+            end = source.rfind(b"\n", newline, end) + 1
         ends.append(end)
     return _partition(node, source, context, types, ends)
 
