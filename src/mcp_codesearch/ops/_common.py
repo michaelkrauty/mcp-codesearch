@@ -144,6 +144,24 @@ def prefix_in(scope: Scope, prefix: str | None) -> str:
     return "" if relative == "." else relative
 
 
+def resolve_language(language: str | None) -> str | None:
+    """Turn a language, an alias such as ``ts`` or an extension into the indexed name."""
+    from mcp_codesearch.indexer.discovery import LANGUAGE_ALIASES  # noqa: PLC0415
+
+    given = (language or "").strip().lower()
+    if not given:
+        return None
+    name = given.removeprefix(".")
+    known = sorted(set(LANGUAGE_ALIASES.values()))
+    name = LANGUAGE_ALIASES.get(name, name)
+    if name not in known:
+        raise OpError(
+            f"unknown language {language!r}. Use a file extension or one of: {', '.join(known)}",
+            "invalid_input",
+        )
+    return name
+
+
 # --------------------------------------------------------------------------- #
 # Failures
 # --------------------------------------------------------------------------- #

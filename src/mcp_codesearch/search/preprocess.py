@@ -147,6 +147,7 @@ class ParsedQuery(BaseModel):
     """Parsed query with extracted structured components."""
 
     text: str  # Remaining natural language text
+    phrase: str | None = None  # Content of a quoted phrase, to be matched exactly
     function_name: str | None = None
     class_name: str | None = None
     file_pattern: str | None = None
@@ -282,10 +283,29 @@ def expand_synonyms(
     return "".join(result_parts)
 
 
-def quoted_phrase(query: str) -> str | None:
-    """Remove just the outer quotes of a whole-query literal."""
-    text = query.strip()
-    return text[1:-1] if text.startswith('"') and text.endswith('"') else None
+# From a quote that starts a word to the first one that ends a word and leaves an
+# even number of quotes in between, so that those of a string literal are inside.
+_QUOTED = re.compile(r'(?<!\S)"[^"]*(?:"[^"]*"[^"]*)*?"(?!\S)')
+
+
+def quoted_phrases(query: str) -> tuple[list[str], str]:
+    """Return the quoted phrases of a query and its filters, if it has nothing else.
+
+    Only a phrase that starts with a word can follow another. Otherwise, the quotes
+    in between are part of one phrase, as in ``"join(" ")"``. A query that starts and
+    ends with a quote is always literal.
+    """
+    query = query.strip()
+    parts = list(_QUOTED.finditer(query))
+    only_filters = bool(parts) and not _parse_filters(_QUOTED.sub("", query)).text
+    if only_filters and len(parts) > 1 and all(re.match(r'"\w', p[0]) for p in parts[1:]):
+        return [p[0][1:-1] for p in parts], _QUOTED.sub("", query)
+    if len(query) > 1 and query[0] == query[-1] == '"':
+        return [query[1:-1]], ""
+    if only_filters:
+        start, end = parts[0].start(), parts[-1].end()
+        return [query[start + 1 : end - 1]], query[:start] + query[end:]
+    return [], query
 
 
 # C# indexes the full operator name, including checked and conversion targets.
@@ -311,12 +331,23 @@ def parse_query(query: str) -> ParsedQuery:
       - path:part of the directories
       - -path:exclude (negative)
 
+    Filters can stand beside a quoted phrase, which stays in quotes in ``text``.
+    Those inside the quotes are part of the phrase.
+
     Example: "function:processData error handling"
            -> ParsedQuery(text="error handling", function_name="processData")
     """
+    phrases, filters = quoted_phrases(query)
+    result = _parse_filters(filters)
+    if phrases:
+        result.phrase = '" "'.join(phrases)
+        result.text = f'"{result.phrase}"'
+    return result
+
+
+def _parse_filters(query: str) -> ParsedQuery:
+    """Take the filters out of a query without regard to quotes."""
     result = ParsedQuery(text=query)
-    if quoted_phrase(query) is not None:
-        return result
     remaining = query
 
     # Operators start a token. A word boundary alone also matches inside code
@@ -332,7 +363,9 @@ def parse_query(query: str) -> ParsedQuery:
     match = re.search(r'(?<!\S)(?:class|cls|type|struct):(@?\w+)(?!\S)', remaining, re.I)
     if match:
         result.class_name = match.group(1)
-        result.chunk_type = "class"  # Treat struct as class for filtering purposes
+        # Treat struct as class for filtering purposes. Beside fn:, it names the
+        # class that a method belongs to.
+        result.chunk_type = result.chunk_type or "class"
         remaining = remaining[:match.start()] + remaining[match.end():]
 
     # file:pattern

@@ -58,8 +58,9 @@ equals 'codesearch search auth middleware'. Use 'codesearch -- QUERY' to search
 for a word that is also a command name.
 
 Query syntax: fn:NAME, class:NAME, struct:NAME, path:PART, -path:PART, file:GLOB,
-scope:function|class|test|impl. A whole query in double quotes matches exactly;
-the shell needs quotes of its own around them: '"exact phrase"'.
+scope:function|class|test|impl. fn:NAME class:NAME finds a method of a class.
+A phrase in double quotes, alone or with filters, matches exactly; the shell needs
+quotes of its own around them: '"exact phrase"' or '"exact phrase" path:src'.
 
 Without -p, or with '-p .', commands use the root of the enclosing Git repository,
 or the current directory outside of one. A search with -p in part of an indexed
@@ -331,7 +332,14 @@ def build_parser(*, json_errors: bool = False) -> argparse.ArgumentParser:  # no
     )
     search.add_argument("-m", "--mode", choices=("both", "chunk", "file"), default="both")
     search.add_argument("-n", "--limit", type=_positive_int, default=10)
-    search.add_argument("-l", "--lang", "--language", dest="lang", metavar="LANG")
+    search.add_argument(
+        "-l",
+        "--lang",
+        "--language",
+        dest="lang",
+        metavar="LANG",
+        help="language or file extension, such as python or ts",
+    )
     search.add_argument(
         "--prefix", metavar="PATH", help="only this directory or file below the searched path"
     )
@@ -345,9 +353,16 @@ def build_parser(*, json_errors: bool = False) -> argparse.ArgumentParser:  # no
     similar.add_argument("-F", "--file", help="read the snippet from a file")
     path_option(similar)
     similar.add_argument("-n", "--limit", type=_positive_int, default=10)
-    similar.add_argument("-l", "--lang", "--language", dest="lang", metavar="LANG")
     similar.add_argument(
-        "--include-self", action="store_true", help="keep exact matches of the snippet"
+        "-l",
+        "--lang",
+        "--language",
+        dest="lang",
+        metavar="LANG",
+        help="language or file extension, such as python or ts",
+    )
+    similar.add_argument(
+        "--include-self", action="store_true", help="keep the file or the snippet itself"
     )
     _add_output_options(similar)
 
@@ -522,6 +537,7 @@ async def _cmd_similar(args: argparse.Namespace, out: Printer) -> int:
         limit=args.limit,
         language=args.lang,
         exclude_self=not args.include_self,
+        source=args.file,
     )
     return _print_found(out, result, empty="no results")
 

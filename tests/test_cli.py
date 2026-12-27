@@ -683,6 +683,7 @@ def test_similar_snippet_sources(source, monkeypatch, capsys, tmp_path):
     assert code == 0 and json.loads(out)["notes"] == ["keyword only"]
     assert run.await_args.args == ("def x(): pass", None)
     assert run.await_args.kwargs["exclude_self"] is False
+    assert run.await_args.kwargs["source"] == (str(snippet) if source == "file" else None)
     assert "keyword only" in err
 
 

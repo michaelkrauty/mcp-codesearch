@@ -1,5 +1,22 @@
 # Changelog
 
+## [3.2.0] - 2026-12-26
+
+This release uses vector-core 2.0.2. Existing indexes keep working, and nothing is embedded again. The Go and front matter changes apply to files as they change, or to all of them after `codesearch index --force`.
+
+### Added
+
+- A quoted phrase can stand beside filters: `'"exact phrase" path:src'`. It used to turn into a search by meaning. Empty quotes and queries of several phrases are errors.
+- The language filter accepts file extensions and common short names in any case, such as `ts`, `py` or `cs`. An unknown language is an error that lists the supported ones, where it used to find nothing.
+- `fn:Reset class:WorkerPool` finds a method of a class. It could not match before.
+
+### Fixed
+
+- `codesearch similar -F FILE` leaves out the file itself, and `find_similar` leaves out every chunk of the snippet. Only a chunk equal to the whole snippet was left out before.
+- Go types have names, also in grouped declarations, so `struct:NAME` and file summaries find them. Go methods record the type they belong to.
+- Go imports come from import declarations only, not from other strings near the top of the file.
+- Comments in the YAML front matter of a Markdown file are no longer headings.
+
 ## [3.1.0] - 2026-12-26
 
 This release uses vector-core 2.0.1. The next incremental index refreshes Markdown and C# files. Unchanged files in other languages need no work. Embedding fingerprints are unchanged.

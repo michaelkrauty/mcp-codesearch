@@ -5,7 +5,6 @@ from __future__ import annotations
 import logging
 import threading
 from collections.abc import Iterator
-from itertools import pairwise
 from typing import Any
 
 import tree_sitter_language_pack
@@ -262,14 +261,59 @@ def _csharp_fields(node: Any, source: bytes, context: str | None) -> Iterator[Ch
         for variable in declaration.named_children
         if variable.type == "variable_declarator"
     ]
+    ends = [variable.start_byte for variable in variables[1:]]
+    return _partition(node, source, context, variables, ends)
+
+
+def _go_types(node: Any, source: bytes, context: str | None) -> Iterator[Chunk]:
+    """Partition a type declaration, keeping the comments on a type with it."""
+    types: list[Any] = []
+    ends = []
+    last = None  # The previous type, or the last comment that belongs to it
+    for child in node.named_children:
+        if child.type == "comment":
+            # A comment belongs to the type that ends on the line it starts on.
+            if last and child.start_point.row == last.end_point.row:
+                last = child
+        elif child.type in ("type_spec", "type_alias"):
+            if last:
+                newline = source.find(b"\n", last.end_byte, child.start_byte)
+                end = newline if newline != -1 else child.start_byte
+                while source[end : end + 1].isspace():
+                    end += 1
+                if newline != -1:
+                    # The indentation of the next line belongs to what follows.
+                    end = source.rfind(b"\n", newline, end) + 1
+                ends.append(end)
+            types.append(child)
+            last = child
+    return _partition(node, source, context, types, ends)
+
+
+def _go_receiver(node: Any, source: bytes) -> list[str]:
+    """The type that a Go method belongs to, as context. Nothing else has a receiver."""
+    receiver = node.child_by_field_name("receiver")
+    stack = [receiver] if receiver else []
+    while stack:
+        current = stack.pop()
+        if current.type == "type_identifier":
+            return [f"type:{current.text.decode()}"]
+        # Pointers, parentheses and type arguments can surround the name, which comes first.
+        stack.extend(reversed(current.named_children))
+    return []
+
+
+def _partition(
+    node: Any, source: bytes, context: str | None, parts: list[Any], ends: list[int]
+) -> Iterator[Chunk]:
+    """Split a declaration of several names after each of them, without gaps."""
     start, line = node.start_byte, node.start_point.row + 1
-    for variable, following in pairwise([*variables, None]):
-        end = following.start_byte if following else node.end_byte
+    for part, end in zip(parts, [*ends, node.end_byte], strict=False):
         text = source[start:end].decode()
         yield Chunk(
             content=text,
-            chunk_type=_CSHARP_TYPES[node.type],
-            name=_get_node_name(variable, source),
+            chunk_type=_node_to_chunk_type(node.type),
+            name=_get_node_name(part, source),
             start_line=line,
             end_line=line + text.count("\n") - int(text.endswith("\n")),
             context=context,
@@ -277,6 +321,14 @@ def _csharp_fields(node: Any, source: bytes, context: str | None) -> Iterator[Ch
             end_byte=end,
         )
         start, line = end, line + text.count("\n")
+
+
+# Declarations that can define several names. Each is a definition in one language only.
+_SPLIT_DECLARATIONS = {
+    "field_declaration": _csharp_fields,
+    "event_field_declaration": _csharp_fields,
+    "type_declaration": _go_types,
+}
 
 
 def _node_to_chunk_type(node_type: str) -> str:  # noqa: PLR0911
@@ -437,6 +489,19 @@ def _generate_class_overview(node: Any, source: bytes, name: str | None, languag
     return "\n".join(parts)
 
 
+def parse_source(source: bytes, language: str) -> Any | None:
+    """Return the root of the syntax tree, or None if the parser is unavailable."""
+    ts_language = LANGUAGE_MAP[language]
+    parser = _get_cached_parser(ts_language)
+    if parser is None:
+        return None
+    # tree-sitter Parser instances are stateful and not safe to drive from two
+    # worker threads concurrently. Different languages retain independent
+    # locks so unrelated parsers can still run in parallel.
+    with _get_parser_lock(ts_language):
+        return parser.parse(source).root_node
+
+
 def chunk_with_treesitter(content: str, language: str) -> list[Chunk]:
     """Extract definitions, returning an empty list if the parser is unavailable."""
     return try_chunk_with_treesitter(content, language) or []
@@ -444,20 +509,13 @@ def chunk_with_treesitter(content: str, language: str) -> list[Chunk]:
 
 def try_chunk_with_treesitter(content: str, language: str) -> list[Chunk] | None:
     """Distinguish a failed parser load (None) from a file without definitions ([])."""
-    ts_language = LANGUAGE_MAP.get(language)
-    if not ts_language:
+    if language not in LANGUAGE_MAP:
         return []
 
-    parser = _get_cached_parser(ts_language)
-    if parser is None:
-        return None
-
     source = content.encode("utf-8")
-    # tree-sitter Parser instances are stateful and not safe to drive from two
-    # worker threads concurrently. Different languages retain independent
-    # locks so unrelated parsers can still run in parallel.
-    with _get_parser_lock(ts_language):
-        tree = parser.parse(source)
+    root = parse_source(source, language)
+    if root is None:
+        return None
 
     definition_types = set(DEFINITION_TYPES.get(language, []))
     chunks: list[Chunk] = []
@@ -466,7 +524,7 @@ def try_chunk_with_treesitter(content: str, language: str) -> list[Chunk] | None
     # recursion limit (1000) on files with deeply nested expressions —
     # heavily-parenthesized math, long method chains, large template trees, etc.
     # Children are pushed in reverse so they pop in source order.
-    stack: list[tuple[Any, list[str]]] = [(tree.root_node, [])]
+    stack: list[tuple[Any, list[str]]] = [(root, [])]
     while stack:
         node, context_parts = stack.pop()
 
@@ -480,9 +538,9 @@ def try_chunk_with_treesitter(content: str, language: str) -> list[Chunk] | None
                 stack.append((child, context_parts))
             continue
 
-        full_context = _build_context_path(context_parts)
-        if language == "csharp" and node.type in ("field_declaration", "event_field_declaration"):
-            chunks.extend(_csharp_fields(node, source, full_context))
+        full_context = _build_context_path(context_parts + _go_receiver(node, source))
+        if split := _SPLIT_DECLARATIONS.get(node.type):
+            chunks.extend(split(node, source, full_context))
             continue
         # Handle decorated definitions (Python). The wrapper node carries the
         # decorators, but the type and container decisions, the overview

@@ -18,11 +18,18 @@ from vector_core import EmbeddingServiceError
 from vector_core.storage.qdrant import QdrantConnectionError
 
 from mcp_codesearch.cli import build_parser, route_argv
+from mcp_codesearch.indexer.chunker import chunk_file
 from mcp_codesearch.ops import collections as ops_collections
 from mcp_codesearch.ops import indexing as ops_indexing
 from mcp_codesearch.ops import search as ops_search
 from mcp_codesearch.ops import similar as ops_similar
-from mcp_codesearch.ops._common import Deps, prefix_in, resolve_root, resolve_scope
+from mcp_codesearch.ops._common import (
+    Deps,
+    prefix_in,
+    resolve_language,
+    resolve_root,
+    resolve_scope,
+)
 from mcp_codesearch.ops.models import ChangedSearchOpResult, IndexInfo, OpError, Scope
 from mcp_codesearch.search import query as query_module
 from mcp_codesearch.services.indexing_service import IndexingStats, VocabularyRepairStats
@@ -1129,3 +1136,100 @@ async def test_references_are_truncated_if_the_scan_was(tmp_path):
     )
     assert storage.exact_match_search.await_args.kwargs["limit"] == 1000
     assert refs.results == [] and refs.truncated
+
+
+@pytest.mark.parametrize("query", ['"', '"" ""', '"" path:src', 'fn:f " "'])
+async def test_search_rejects_empty_quotes(query, tmp_path):
+    with pytest.raises(OpError, match="the query cannot be empty"):
+        await ops_search.run_code_search(query, str(tmp_path), deps=_untouchable_deps())
+
+
+@pytest.mark.parametrize(
+    "query", ['"a b" "c"', '"a" path:src "b"', '"a path:src" "b"', '"f("a")" "b"']
+)
+async def test_search_rejects_several_phrases(query, tmp_path):
+    with pytest.raises(OpError, match="only one quoted phrase") as exc:
+        await ops_search.run_code_search(query, str(tmp_path), deps=_untouchable_deps())
+    assert exc.value.code == "invalid_input"
+
+
+@pytest.mark.parametrize(
+    ("given", "language"),
+    [
+        ("ts", "typescript"),
+        ("TSX", "typescript"),
+        (".py", "python"),
+        ("js", "javascript"),
+        ("cs", "csharp"),
+        ("C#", "csharp"),
+        ("c++", "cpp"),
+        ("golang", "go"),
+        ("Rust", "rust"),
+        ("", None),
+        (None, None),
+    ],
+)
+def test_language_aliases(given, language):
+    assert resolve_language(given) == language
+
+
+def test_a_lone_dot_is_no_language():
+    with pytest.raises(OpError, match="unknown language"):
+        resolve_language(".")
+
+
+async def test_every_operation_with_a_language_checks_it(tmp_path):
+    root, options = str(tmp_path), {"language": "klingon", "deps": _untouchable_deps()}
+    for operation in (
+        ops_search.run_code_search("q", root, **options),
+        ops_search.run_search_multiple("q", [root], **options),
+        ops_search.run_search_changed("q", root, since="HEAD", **options),
+        ops_similar.run_find_similar("code", root, **options),
+    ):
+        with pytest.raises(OpError, match="unknown language 'klingon'.*typescript") as exc:
+            await operation
+        assert exc.value.code == "invalid_input"
+
+
+async def test_similar_leaves_out_the_source_file_or_the_chunks_of_a_snippet(tmp_path):
+    code = "def f(): pass\n\ndef g(): return 1\n"
+    (tmp_path / "own.py").write_text(code)
+    storage = _storage()
+    hits = [
+        _result("own.py"),
+        _result("own.py", content="def g(): return 1"),
+        _result("copy.py"),
+        _result("other.py", content="def h(): return 2"),
+    ]
+    storage.hybrid_search = AsyncMock(return_value=hits)
+    deps = _deps(storage=storage, embedder=_embedder())
+
+    async def similar(**options):
+        found = await ops_similar.run_find_similar(code, str(tmp_path), deps=deps, **options)
+        return [r.path for r in found.results]
+
+    assert await similar(source=tmp_path / "own.py") == ["copy.py", "other.py"]
+    assert await similar(source=tmp_path.parent / "elsewhere.py") == ["other.py"]
+    assert await similar() == ["other.py"]
+    assert len(await similar(source=tmp_path / "own.py", exclude_self=False)) == 4
+    await similar(language="PY")
+    assert storage.hybrid_search.await_args.kwargs["language"] == "python"
+
+
+@pytest.mark.parametrize("newline", ["\n", "\r\n"])
+async def test_similar_leaves_out_every_chunk_of_a_large_class(newline, tmp_path):
+    lines = ["class Big:", '    """Doc."""', "    def f(self):", *["        work()"] * 60, ""]
+    code = newline.join(lines)
+    chunks = chunk_file(code, "python")
+    assert "class_overview" in {c.chunk_type for c in chunks}
+    hits = [_result("big.py", content=c.content, chunk_type=c.chunk_type) for c in chunks]
+    other = _result("other.py", content="class Big: ...", chunk_type="class_overview")
+    storage = _storage()
+    storage.hybrid_search = AsyncMock(return_value=[*hits, other])
+    deps = _deps(storage=storage, embedder=_embedder())
+    for snippet in (code, "\n".join(lines)):
+        found = await ops_similar.run_find_similar(snippet, str(tmp_path), deps=deps)
+        assert [r.path for r in found.results] == ["other.py"]
+    overview = next(c.content for c in chunks if c.chunk_type == "class_overview")
+    found = await ops_similar.run_find_similar(overview, str(tmp_path), deps=deps)
+    assert overview not in [r.content for r in found.results]

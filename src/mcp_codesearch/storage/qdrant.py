@@ -223,6 +223,7 @@ class SearchResult(BaseModel):
     start_line: int | None = None
     end_line: int | None = None
     content: str | None = None
+    context: str | None = None  # enclosing definitions, such as class:Outer.class:Inner
     start_byte: int | None = None
     end_byte: int | None = None
     # Degraded mode indicator (sparse-only fallback)
@@ -242,6 +243,7 @@ _RESULT_FIELDS = {
         "start_line",
         "end_line",
         "content",
+        "context",
         "start_byte",
         "end_byte",
     ),
@@ -872,6 +874,7 @@ class QdrantStorage:
         "name",
         "summary",
         "content",
+        "context",
         "source_coverage",
         "language",
         "chunk_type",

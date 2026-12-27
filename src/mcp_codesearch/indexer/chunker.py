@@ -8,13 +8,34 @@ from itertools import pairwise
 
 from mcp_codesearch.settings import settings
 
-from .treesitter import Chunk, try_chunk_with_treesitter
+from .treesitter import Chunk, parse_source, try_chunk_with_treesitter
 
 # File-local policies, independent of the collection's embedding identity.
 # An absent marker remains current for languages not listed here.
 CHUNK_POLICIES = {"markdown": "markdown-sections-v1", "csharp": "csharp-ast-v1"}
 
 _FENCE_OPEN = re.compile(r"(?: {0,3}|( {0,3}(?:[-+*]|[0-9]{1,9}[.)])[ \t]{1,4}))(`{3,}|~{3,})(.*)")
+
+
+_FRONT_MATTER = re.compile(r"---[ \t\r]*\n(.*?)^(?:---|\.\.\.)[ \t\r]*$", re.M | re.S)
+
+
+def _front_matter_lines(content: str) -> int:
+    """Count the lines of front matter, a YAML mapping between lines of dashes at the top.
+
+    Anything else there is Markdown, as a thematic break can start a document too.
+    """
+    match = _FRONT_MATTER.match(content)
+    root = parse_source(match[1].encode(), "yaml") if match else None
+    if match is None or root is None or root.has_error:
+        return 0
+    values = [value for document in root.named_children for value in document.named_children]
+    is_mapping = any(
+        node.type in ("block_mapping", "flow_mapping")
+        for value in values
+        for node in value.named_children
+    )
+    return match[0].count("\n") + 1 if is_mapping else 0
 
 
 def build_chunk_vocabulary_text(content: str, imports: list[str] | None) -> str:
@@ -30,12 +51,16 @@ def _markdown_headings(content: str) -> Iterator[tuple[int, str | None]]:
     fence = ""
     list_indent = ""
     first_content = None
-    for index, raw in enumerate(content.removeprefix("\ufeff").split("\n")):
+    content = content.removeprefix("\ufeff")
+    body_start = _front_matter_lines(content)
+    for index, raw in enumerate(content.split("\n")):
         line = raw.rstrip(" \t\r")
         if not line:
             continue
         if first_content is None:
             first_content = index
+        if index < body_start:
+            continue
         if fence:
             # Measure closing indentation relative to the enclosing list item.
             body = line.expandtabs(4) if list_indent else line
@@ -375,11 +400,19 @@ def _extract_imports(content: str, language: str) -> list[str]:
             if module and module not in imports:
                 imports.append(module)
     elif language == "go":
-        # Go: import "X" or import ( "X" "Y" )
-        for match in re.finditer(r'"([^"]+)"', content[:1000]):  # Check first 1000 chars
-            full_module = match.group(1)
-            parts = full_module.split("/")
-            module = parts[-1] if parts else full_module  # Get package name
+        # Go: import "X" or import ( "X" "Y" ), only at the top level
+        root = parse_source(content.encode(), "go")
+        specs = [
+            spec
+            for node in (root.named_children if root else ())
+            if node.type == "import_declaration"
+            for child in node.named_children
+            for spec in (child.named_children if child.type == "import_spec_list" else [child])
+            if spec.type == "import_spec"
+        ]
+        for spec in specs:
+            path = spec.child_by_field_name("path").text.decode().strip('"`')
+            module = path.rpartition("/")[2]  # Get package name
             if module and module not in imports:
                 imports.append(module)
 
@@ -424,7 +457,8 @@ def generate_file_summary(content: str, chunks: list[Chunk], language: str) -> s
     }
     definitions = []
     for chunk in chunks:
-        if chunk.name and chunk.context is None:  # Top-level only
+        # Top-level only, which every definition in Go is, even a method.
+        if chunk.name and (chunk.context is None or language == "go"):
             type_abbrev = TYPE_ABBREV.get(chunk.chunk_type, chunk.chunk_type[:3])
             definition = f"{type_abbrev}:{chunk.name}"
             if definition not in definitions:

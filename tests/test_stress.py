@@ -8,6 +8,7 @@ Run with: pytest -m stress tests/test_stress.py -v
 """
 
 import random
+import sys
 import time
 from pathlib import Path
 
@@ -194,29 +195,29 @@ class TestLargeCodebaseDiscovery:
 class TestLargeFileChunking:
     """Stress tests for file chunking."""
 
-    def test_chunk_large_python_file(self) -> None:
-        """Chunk a large Python file."""
-        content = generate_python_file(lines=2000)
+    def test_chunking_work_grows_linearly(self) -> None:
+        """Count executed lines rather than time, which depends on the machine."""
 
-        start = time.time()
-        chunks = chunk_file(content, "python")
-        elapsed = time.time() - start
+        def work(lines: int) -> int:
+            content = generate_python_file(lines=lines)
+            count = 0
 
-        assert len(chunks) > 0
-        assert elapsed < 2.0, f"Chunking took too long: {elapsed:.2f}s"
-        print(f"\nChunked 2000-line Python file into {len(chunks)} chunks in {elapsed:.2f}s")
+            def trace(_frame, event, _arg):
+                nonlocal count
+                count += event == "line"
+                return trace
 
-    def test_chunk_very_large_file(self) -> None:
-        """Chunk a very large file (5000 lines)."""
-        content = generate_python_file(lines=5000)
+            previous = sys.gettrace()
+            sys.settrace(trace)
+            try:
+                chunks = chunk_file(content, "python")
+            finally:
+                sys.settrace(previous)
+            assert len(chunks) > lines // 50
+            return count
 
-        start = time.time()
-        chunks = chunk_file(content, "python")
-        elapsed = time.time() - start
-
-        assert len(chunks) > 0
-        assert elapsed < 5.0, f"Chunking took too long: {elapsed:.2f}s"
-        print(f"\nChunked 5000-line file into {len(chunks)} chunks in {elapsed:.2f}s")
+        # Linear work would be 4 times as much, and quadratic work 16 times.
+        assert work(8000) < 6 * work(2000)
 
     def test_chunk_many_files(self, tmp_path: Path) -> None:
         """Chunk many files in sequence."""

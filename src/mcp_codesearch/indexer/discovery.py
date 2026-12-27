@@ -138,6 +138,15 @@ EXTENSION_TO_LANGUAGE = {
     ".scss": "scss",
 }
 
+# Other names for a language, besides its file extensions.
+LANGUAGE_ALIASES = {
+    **{ext[1:]: language for ext, language in EXTENSION_TO_LANGUAGE.items()},
+    "golang": "go",
+    "c++": "cpp",
+    "c#": "csharp",
+    "shell": "bash",
+}
+
 
 # Directories never traversed during discovery (VCS internals, dependencies,
 # build artifacts, caches). These are pruned regardless of ignore files.

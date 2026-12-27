@@ -21,7 +21,11 @@ async def find_similar(
     exclude_self: bool = True,
     output_format: OutputFormat = "text",
 ) -> str:
-    """Find code like a snippet, excluding exact matches unless exclude_self is false."""
+    """Find code like a snippet, which can be a whole file.
+
+    Chunks that the snippet contains are left out unless exclude_self is false.
+    language is a name or file extension: python or ts.
+    """
     result = await ops.run_find_similar(
         code, path, limit=limit, language=language, exclude_self=exclude_self
     )

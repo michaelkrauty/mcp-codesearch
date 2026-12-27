@@ -31,7 +31,6 @@ from mcp_codesearch.search.preprocess import (
     ParsedQuery,
     file_pattern_pushdown_tokens,
     preprocess_query,
-    quoted_phrase,
 )
 from mcp_codesearch.settings import PATH_BOOST_MAX, PATH_BOOST_PATTERNS
 from mcp_codesearch.storage.qdrant import (
@@ -101,11 +100,11 @@ def _plan_query(query: str, parsed: ParsedQuery) -> QueryPlan:
     has_name_filter = bool(parsed.function_name or parsed.class_name)
     has_semantic_text = bool(parsed.text and parsed.text.strip())
 
-    if (phrase := quoted_phrase(query)) is not None:
+    if parsed.phrase is not None:
         # Exact phrase search - skip semantic, use exact match
         return QueryPlan(
             query_type=QueryType.EXACT_PHRASE,
-            search_text=phrase,
+            search_text=parsed.phrase,
             name_filter=None,
             skip_embedding=True,
         )
@@ -295,6 +294,12 @@ _DEFINITION_TYPES = {
 }
 
 
+def _is_member(result: SearchResult, cls: str) -> bool:
+    """Whether a definition is directly inside of a class whose name contains ``cls``."""
+    kind, _, name = (result.context or "").lower().rpartition(".")[2].partition(":")
+    return kind in _DEFINITION_TYPES["class"] and cls in name
+
+
 def _definition_filter(parsed: ParsedQuery) -> Callable[[SearchResult], bool] | None:
     """Apply the same name and kind constraints during exact scans and after retrieval."""
     function = (parsed.function_name or "").lower()
@@ -308,7 +313,7 @@ def _definition_filter(parsed: ParsedQuery) -> Callable[[SearchResult], bool] | 
         if kinds and result.chunk_type is not None and result.chunk_type not in kinds:
             return False
         name = (result.name or "").lower()
-        if cls not in name:
+        if cls and not (_is_member(result, cls) if function else cls in name):
             return False
         # A constructor is not its destructor, nor is operator + the same as operator ++.
         if function and (name.startswith("~") or " " in function):
@@ -326,8 +331,8 @@ def _filter_by_parsed_query(
     """Drop results that a constraint of the query rules out.
 
     These are the path constraints (see path_filter), ``fn:X`` and ``class:X``,
-    which match part of a chunk's name, and ``scope:X``, which selects chunk types
-    or test code.
+    which match part of a chunk's name, or together a method and its class, and
+    ``scope:X``, which selects chunk types or test code.
     """
     admits = path_filter(parsed, prefix)
     filtered = [r for r in results if admits(r.path)] if admits else results
