@@ -2,7 +2,7 @@
 
 ## [3.2.0] - 2026-12-26
 
-Existing indexes keep working, and nothing is embedded again. The Go and front matter changes apply to files as they change, or to all of them after `codesearch index --force`.
+This release uses vector-core 2.0.2. Existing indexes keep working, and nothing is embedded again. The Go and front matter changes apply to files as they change, or to all of them after `codesearch index --force`.
 
 ### Added
 
