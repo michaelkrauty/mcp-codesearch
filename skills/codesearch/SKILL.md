@@ -5,7 +5,7 @@ description: Find code by behavior, locate similar snippets or symbol references
 
 # codesearch
 
-Use it when you know what code does. Use `rg` or `grep` for exact text or exhaustive matches.
+Search by behavior when you do not know where to look. For exact text or a small set of known files, start with `rg` or `grep`.
 
 ```sh
 codesearch retry with backoff -p repo-a -p repo-b --global
@@ -23,6 +23,7 @@ codesearch collections cleanup
 Query syntax: `fn:NAME`, `class:NAME`, `struct:NAME`, `path:PART`, `-path:PART`, `file:GLOB`, `scope:function`.
 
 - The first search builds the index, which can take minutes. Later ones update it.
+- If you plan to read the source, use `--files -n 3` for paths without previews. To see whole matching chunks instead of the first few lines, use `-f markdown` with a small `-n`.
 - `--prefix src` matches a directory prefix. `path:src` matches part of a directory name anywhere.
 - Without `-p`, uses the Git root, or the current directory outside Git. `-p subdir` reuses the index of an indexed parent.
 - `--since` takes a revision, `2026-12-01` or `3.days.ago`, and includes uncommitted and untracked files.
