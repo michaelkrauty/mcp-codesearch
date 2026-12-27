@@ -30,7 +30,8 @@ async def run_list_collections(*, deps: Deps = DEFAULT_DEPS) -> list[CollectionE
     """List indexed codebases for the current embedding identity, then retained ones."""
     storage = await deps.storage()
     entries = []
-    for name in await storage.list_collections():
+    current, preserved = await storage.collection_inventory()
+    for name in current:
         metadata = await storage.get_metadata(name)
         path = metadata.get("codebase_path") if metadata else None
         if not path:
@@ -41,7 +42,7 @@ async def run_list_collections(*, deps: Deps = DEFAULT_DEPS) -> list[CollectionE
         else:
             state = "valid" if Path(path).exists() else "missing"
         entries.append(CollectionEntry(name, path or None, state))
-    for name in await storage.list_preserved_collections():
+    for name in preserved:
         metadata = await storage.get_metadata(name)
         path = metadata.get("codebase_path") if metadata else None
         entries.append(CollectionEntry(name, path or None, "retained"))

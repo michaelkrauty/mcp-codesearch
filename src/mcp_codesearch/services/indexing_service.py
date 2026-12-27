@@ -308,11 +308,7 @@ class IndexingService:
             compatibility_verified = False
             if force and resume_build:
                 try:
-                    await self._verify_embedding_dim(col_name)
-                    await self._verify_embedding_model(col_name, abs_path)
-                    await self._verify_embedding_deployment(col_name, abs_path)
-                    await self._verify_embedding_identity(col_name)
-                    await self._reconcile_if_count_mismatch(col_name)
+                    await self._verify_collection(col_name, metadata)
                     compatibility_verified = True
                 except (
                     EmbeddingDeploymentMismatchError,
@@ -371,11 +367,7 @@ class IndexingService:
                 # are still compatible with the current embedding model before
                 # we index into or search against it.
                 if not compatibility_verified:
-                    await self._verify_embedding_dim(col_name)
-                    await self._verify_embedding_model(col_name, abs_path)
-                    await self._verify_embedding_deployment(col_name, abs_path)
-                    await self._verify_embedding_identity(col_name)
-                    await self._reconcile_if_count_mismatch(col_name)
+                    await self._verify_collection(col_name, metadata)
 
                 # Incremental index with fast change detection
                 indexed_metadata = await self._storage.get_indexed_files_metadata(col_name)
@@ -398,6 +390,14 @@ class IndexingService:
                         indexing_in_progress=False,
                     )
                 return result
+
+    async def _verify_collection(self, col_name: str, metadata: dict[str, Any] | None) -> None:
+        """Check provenance against the single metadata snapshot read under the lock."""
+        await self._verify_embedding_dim(col_name)
+        self._verify_embedding_model(col_name, metadata)
+        self._verify_embedding_deployment(col_name, metadata)
+        self._verify_embedding_identity(col_name, metadata)
+        await self._reconcile_if_count_mismatch(col_name)
 
     async def _verify_embedding_dim(self, col_name: str) -> None:
         """Refuse to reuse a collection whose dense vectors no longer match the
@@ -428,26 +428,22 @@ class IndexingService:
         if stored is not None and stored != expected:
             raise EmbeddingDimMismatchError(col_name, expected=expected, actual=stored)
 
-    async def _verify_embedding_model(self, col_name: str, codebase_path: str) -> None:
+    def _verify_embedding_model(self, col_name: str, metadata: dict[str, Any] | None) -> None:
         """Reject unknown provenance; retained legacy indexes are never stamped.
 
         Normal configuration changes select a different physical collection.
         This guard detects damaged or foreign metadata within the selected one.
         """
         expected = self._storage.identity.model
-        metadata = await self._storage.get_metadata(col_name)
         stored = metadata.get("embedding_model") if metadata else None
         if not isinstance(stored, str) or stored != expected:
             raise EmbeddingModelMismatchError(col_name, expected=expected, actual=stored)
 
-    async def _verify_embedding_deployment(
-        self,
-        col_name: str,
-        codebase_path: str,
+    def _verify_embedding_deployment(
+        self, col_name: str, metadata: dict[str, Any] | None
     ) -> None:
         """Guard same-name model revisions through the explicit cache namespace."""
         expected = self._storage.identity.namespace
-        metadata = await self._storage.get_metadata(col_name)
         stored = metadata.get("embedding_cache_namespace") if metadata else None
         if stored != expected:
             raise EmbeddingDeploymentMismatchError(
@@ -456,9 +452,8 @@ class IndexingService:
                 actual=stored,
             )
 
-    async def _verify_embedding_identity(self, col_name: str) -> None:
+    def _verify_embedding_identity(self, col_name: str, metadata: dict[str, Any] | None) -> None:
         """Require complete provenance even when a collection has a scoped name."""
-        metadata = await self._storage.get_metadata(col_name)
         payload = metadata.get("embedding_identity") if metadata else None
         expected = self._storage.identity
         try:
