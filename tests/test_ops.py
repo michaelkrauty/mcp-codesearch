@@ -1230,3 +1230,6 @@ async def test_similar_leaves_out_every_chunk_of_a_large_class(newline, tmp_path
     for snippet in (code, "\n".join(lines)):
         found = await ops_similar.run_find_similar(snippet, str(tmp_path), deps=deps)
         assert [r.path for r in found.results] == ["other.py"]
+    overview = next(c.content for c in chunks if c.chunk_type == "class_overview")
+    found = await ops_similar.run_find_similar(overview, str(tmp_path), deps=deps)
+    assert overview not in [r.content for r in found.results]

@@ -86,9 +86,9 @@ async def run_find_similar(
         if own_path is not None:
             return result.path == own_path
         content = normalize(result.content)
-        if result.chunk_type == "class_overview":
-            return content in overviews(result.language)
-        return bool(content) and content in normalized
+        if content in normalized:
+            return bool(content)
+        return result.chunk_type == "class_overview" and content in overviews(result.language)
 
     async with indexing.consistent_read(
         [col_name],
