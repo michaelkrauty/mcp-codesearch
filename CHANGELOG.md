@@ -1,5 +1,18 @@
 # Changelog
 
+## [3.2.1] - 2026-12-26
+
+This release uses vector-core 2.0.3. Existing indexes need no rebuild.
+
+### Fixed
+
+- Interrupting a forced rebuild could erase the record of an earlier unfinished write. Ordinary indexing now retains that record so it can remove stale hits for files deleted between attempts.
+
+### Changed
+
+- Search and collection listings make fewer Qdrant requests. Indexing reuses collection metadata within the current operation and avoids recreating text indexes that already exist.
+- The skill shows how to request just file paths or read whole matching chunks.
+
 ## [3.2.0] - 2026-12-26
 
 This release uses vector-core 2.0.2. Existing indexes keep working, and nothing is embedded again. The Go and front matter changes apply to files as they change, or to all of them after `codesearch index --force`.

@@ -242,7 +242,7 @@ class TestIndexGuardBranch:
         """A service with the cross-process lock and stale-lock cleanup neutralized
         so index() can be driven without filesystem side effects."""
         service = _make_service()
-        service._verify_embedding_identity = AsyncMock()
+        service._verify_embedding_identity = MagicMock()
         service._stale_locks_cleaned = True  # skip cleanup_stale_locks()
 
         @asynccontextmanager
@@ -258,7 +258,7 @@ class TestIndexGuardBranch:
         service._storage.delete_collection = AsyncMock()
         service._storage.create_collection = AsyncMock()
         service._verify_embedding_dim = AsyncMock()
-        service._verify_embedding_model = AsyncMock()
+        service._verify_embedding_model = MagicMock()
         # discover_files returns nothing, so _full_index returns early.
         monkeypatch.setattr(idx_svc, "discover_files", lambda path: [])
 
@@ -272,7 +272,7 @@ class TestIndexGuardBranch:
         service._storage.collection_exists = AsyncMock(return_value=True)
         service._storage.get_indexed_files_metadata = AsyncMock(return_value={})
         service._verify_embedding_dim = AsyncMock()
-        service._verify_embedding_model = AsyncMock()
+        service._verify_embedding_model = MagicMock()
         # No changes detected -> index() returns after the guard runs.
         monkeypatch.setattr(
             idx_svc,
@@ -294,8 +294,8 @@ class TestIndexGuardBranch:
         service._storage.create_collection = AsyncMock()
         service._storage.store_metadata = AsyncMock()
         service._verify_embedding_dim = AsyncMock()
-        service._verify_embedding_model = AsyncMock()
-        service._verify_embedding_deployment = AsyncMock()
+        service._verify_embedding_model = MagicMock()
+        service._verify_embedding_deployment = MagicMock()
         monkeypatch.setattr(
             idx_svc,
             "detect_changes_fast",
@@ -326,8 +326,8 @@ class TestIndexGuardBranch:
                 actual=768,
             )
         )
-        service._verify_embedding_model = AsyncMock()
-        service._verify_embedding_deployment = AsyncMock()
+        service._verify_embedding_model = MagicMock()
+        service._verify_embedding_deployment = MagicMock()
         monkeypatch.setattr(idx_svc, "discover_files", lambda path: [])
 
         await service.index("/proj", force=True)
@@ -378,17 +378,15 @@ class TestVerifyEmbeddingModel:
     def _service_with_metadata(monkeypatch, metadata, model="Qwen3-Embedding-8B", dim=4096):
         service = _make_service()
         service._storage.identity = replace(service._storage.identity, model=model, dimension=dim)
-        service._storage.get_metadata = AsyncMock(return_value=metadata)
-        service._storage.store_metadata = AsyncMock()
-        return service
+        return service, metadata
 
-    async def test_raises_on_model_mismatch(self, monkeypatch):
-        service = self._service_with_metadata(
+    def test_raises_on_model_mismatch(self, monkeypatch):
+        service, metadata = self._service_with_metadata(
             monkeypatch, {"codebase_path": "/proj", "embedding_model": "bge-large-en"}
         )
 
         with pytest.raises(EmbeddingModelMismatchError) as excinfo:
-            await service._verify_embedding_model("codesearch_abc", "/proj")
+            service._verify_embedding_model("codesearch_abc", metadata)
 
         err = excinfo.value
         assert err.collection == "codesearch_abc"
@@ -398,59 +396,58 @@ class TestVerifyEmbeddingModel:
         assert "bge-large-en" in str(err) and "Qwen3-Embedding-8B" in str(err)
         service._storage.store_metadata.assert_not_called()
 
-    async def test_passes_when_model_matches(self, monkeypatch):
-        service = self._service_with_metadata(
+    def test_passes_when_model_matches(self, monkeypatch):
+        service, metadata = self._service_with_metadata(
             monkeypatch,
             {"codebase_path": "/proj", "embedding_model": "Qwen3-Embedding-8B"},
         )
 
-        await service._verify_embedding_model("codesearch_abc", "/proj")
+        service._verify_embedding_model("codesearch_abc", metadata)
 
         service._storage.store_metadata.assert_not_called()
 
-    async def test_missing_provenance_rejected_even_when_model_empty(self, monkeypatch):
-        service = self._service_with_metadata(monkeypatch, None, model="")
+    def test_missing_provenance_rejected_even_when_model_empty(self, monkeypatch):
+        service, metadata = self._service_with_metadata(monkeypatch, None, model="")
 
         with pytest.raises(EmbeddingModelMismatchError):
-            await service._verify_embedding_model("codesearch_abc", "/proj")
+            service._verify_embedding_model("codesearch_abc", metadata)
 
-        service._storage.get_metadata.assert_awaited_once_with("codesearch_abc")
         service._storage.store_metadata.assert_not_called()
 
-    async def test_rejects_missing_metadata_without_backfill(self, monkeypatch):
-        service = self._service_with_metadata(monkeypatch, None)
+    def test_rejects_missing_metadata_without_backfill(self, monkeypatch):
+        service, metadata = self._service_with_metadata(monkeypatch, None)
 
         with pytest.raises(EmbeddingModelMismatchError):
-            await service._verify_embedding_model("codesearch_abc", "/proj")
+            service._verify_embedding_model("codesearch_abc", metadata)
 
         service._storage.store_metadata.assert_not_called()
 
-    async def test_rejects_absent_model_key_without_backfill(self, monkeypatch):
-        service = self._service_with_metadata(monkeypatch, {"codebase_path": "/proj"})
+    def test_rejects_absent_model_key_without_backfill(self, monkeypatch):
+        service, metadata = self._service_with_metadata(monkeypatch, {"codebase_path": "/proj"})
 
         with pytest.raises(EmbeddingModelMismatchError):
-            await service._verify_embedding_model("codesearch_abc", "/proj")
+            service._verify_embedding_model("codesearch_abc", metadata)
 
         service._storage.store_metadata.assert_not_called()
 
-    async def test_model_guard_uses_frozen_identity(self, monkeypatch):
-        service = self._service_with_metadata(
+    def test_model_guard_uses_frozen_identity(self, monkeypatch):
+        service, metadata = self._service_with_metadata(
             monkeypatch, {"embedding_model": "Qwen3-Embedding-8B"}
         )
         monkeypatch.setattr(idx_svc, "settings", SimpleNamespace(embedding_model="changed"))
 
-        await service._verify_embedding_model("codesearch_abc", "/proj")
+        service._verify_embedding_model("codesearch_abc", metadata)
 
         service._storage.store_metadata.assert_not_called()
 
     @pytest.mark.parametrize("stored_model", [123, None, [], {}])
-    async def test_malformed_stored_model_fails_closed(self, monkeypatch, stored_model):
-        service = self._service_with_metadata(
+    def test_malformed_stored_model_fails_closed(self, monkeypatch, stored_model):
+        service, metadata = self._service_with_metadata(
             monkeypatch, {"codebase_path": "/proj", "embedding_model": stored_model}
         )
 
         with pytest.raises(EmbeddingModelMismatchError) as excinfo:
-            await service._verify_embedding_model("codesearch_abc", "/proj")
+            service._verify_embedding_model("codesearch_abc", metadata)
 
         assert excinfo.value.actual == stored_model
         service._storage.store_metadata.assert_not_called()
@@ -462,7 +459,7 @@ class TestIndexBranchInvokesModelGuard:
     @staticmethod
     def _ready_service(monkeypatch) -> IndexingService:
         service = _make_service()
-        service._verify_embedding_identity = AsyncMock()
+        service._verify_embedding_identity = MagicMock()
         service._stale_locks_cleaned = True
 
         @asynccontextmanager
@@ -478,7 +475,7 @@ class TestIndexBranchInvokesModelGuard:
         service._storage.delete_collection = AsyncMock()
         service._storage.create_collection = AsyncMock()
         service._verify_embedding_dim = AsyncMock()
-        service._verify_embedding_model = AsyncMock()
+        service._verify_embedding_model = MagicMock()
         monkeypatch.setattr(idx_svc, "discover_files", lambda path: [])
 
         await service.index("/proj", force=True)
@@ -490,7 +487,7 @@ class TestIndexBranchInvokesModelGuard:
         service._storage.collection_exists = AsyncMock(return_value=True)
         service._storage.get_indexed_files_metadata = AsyncMock(return_value={})
         service._verify_embedding_dim = AsyncMock()
-        service._verify_embedding_model = AsyncMock()
+        service._verify_embedding_model = MagicMock()
         monkeypatch.setattr(
             idx_svc,
             "detect_changes_fast",
@@ -499,46 +496,40 @@ class TestIndexBranchInvokesModelGuard:
 
         result = await service.index("/proj")
 
-        service._verify_embedding_model.assert_awaited_once()
-        # The guard receives the resolved absolute path.
-        args = service._verify_embedding_model.await_args.args
-        assert args[1] == str(Path("/proj").resolve())
+        name = service._storage.collection_name("/proj")
+        service._storage.get_metadata.assert_awaited_once_with(name)
+        service._verify_embedding_model.assert_called_once_with(name, None)
         assert result == (0, 0, None)
 
 
 class TestEmbeddingDeploymentGuard:
-    async def test_uses_frozen_namespace_after_settings_change(self, monkeypatch):
+    def test_uses_frozen_namespace_after_settings_change(self, monkeypatch):
         service = _make_service()
         service._storage.identity = replace(service._storage.identity, namespace="revision-a")
-        service._storage.get_metadata = AsyncMock(
-            return_value={"embedding_cache_namespace": "revision-a"}
-        )
+        metadata = {"embedding_cache_namespace": "revision-a"}
         monkeypatch.setattr(
             idx_svc, "settings", SimpleNamespace(embedding_cache_namespace="revision-b")
         )
 
-        await service._verify_embedding_deployment("codesearch_abc", "/proj")
+        service._verify_embedding_deployment("codesearch_abc", metadata)
 
         service._storage.store_metadata.assert_not_called()
 
-    async def test_rejects_different_explicit_deployment(self, monkeypatch):
+    def test_rejects_different_explicit_deployment(self, monkeypatch):
         service = _make_service()
         service._storage.identity = replace(service._storage.identity, namespace="revision-b")
-        service._storage.get_metadata = AsyncMock(
-            return_value={"embedding_cache_namespace": "revision-a"}
-        )
+        metadata = {"embedding_cache_namespace": "revision-a"}
 
         with pytest.raises(EmbeddingDeploymentMismatchError):
-            await service._verify_embedding_deployment("codesearch_abc", "/proj")
+            service._verify_embedding_deployment("codesearch_abc", metadata)
 
-    async def test_rejects_legacy_deployment_identity_without_backfill(self, monkeypatch):
+    def test_rejects_legacy_deployment_identity_without_backfill(self, monkeypatch):
         service = _make_service()
         service._storage.identity = replace(service._storage.identity, namespace="revision-a")
-        service._storage.get_metadata = AsyncMock(return_value={})
-        service._storage.store_metadata = AsyncMock()
+        metadata = {}
 
         with pytest.raises(EmbeddingDeploymentMismatchError):
-            await service._verify_embedding_deployment("codesearch_abc", "/proj")
+            service._verify_embedding_deployment("codesearch_abc", metadata)
 
         service._storage.store_metadata.assert_not_called()
 

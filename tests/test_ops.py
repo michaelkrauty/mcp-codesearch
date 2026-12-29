@@ -39,6 +39,7 @@ from mcp_codesearch.storage.qdrant import (
     EmbeddingDeploymentMismatchError,
     EmbeddingDimMismatchError,
     EmbeddingModelMismatchError,
+    QdrantStorage,
     SearchResult,
     VocabularyMismatchError,
 )
@@ -543,20 +544,22 @@ async def test_find_references_tags_definitions(tmp_path):
 
 
 async def test_list_collections_classifies_entries(tmp_path):
-    storage = MagicMock()
-    storage.list_collections = AsyncMock(return_value=["valid", "missing", "orphan"])
-    storage.list_preserved_collections = AsyncMock(return_value=["old"])
-    paths = {"valid": str(tmp_path), "missing": str(tmp_path / "gone"), "old": "/x"}
+    storage = QdrantStorage()
+    valid, missing, orphan = [storage.collection_name(f"/{i}") for i in range(3)]
+    old = "codesearch_old"
+    storage._core.list_collections = AsyncMock(return_value=[old, valid, "other", missing, orphan])
+    paths = {valid: str(tmp_path), missing: str(tmp_path / "gone"), old: "/x"}
     storage.get_metadata = AsyncMock(
         side_effect=lambda name: {"codebase_path": paths[name]} if name in paths else None
     )
     storage.infer_codebase_path = AsyncMock(return_value=None)
     entries = await ops_collections.run_list_collections(deps=_deps(storage=storage))
+    storage._core.list_collections.assert_awaited_once_with()
     assert [(e.name, e.path, e.state) for e in entries] == [
-        ("valid", str(tmp_path), "valid"),
-        ("missing", paths["missing"], "missing"),
-        ("orphan", None, "orphan"),
-        ("old", "/x", "retained"),
+        (valid, str(tmp_path), "valid"),
+        (missing, paths[missing], "missing"),
+        (orphan, None, "orphan"),
+        (old, "/x", "retained"),
     ]
 
 

@@ -95,7 +95,11 @@ class IndexIntentStore:
         codebase_path: str,
         operation: IntentOperation,
     ) -> None:
-        """Begin or replace an operation, clearing any prior batch marker."""
+        """Record an operation without losing unfinished work on a forced rebuild.
+
+        Only a deletion supersedes the old intent. Until the rebuild drops
+        the collection, recovery still needs the old batch paths or deletion.
+        """
         with closing(self._connect()) as conn:
             conn.execute("BEGIN IMMEDIATE")
             conn.execute(
@@ -109,6 +113,7 @@ class IndexIntentStore:
                     operation = excluded.operation,
                     pending_paths = '[]',
                     started_at = excluded.started_at
+                WHERE excluded.operation = 'delete'
                 """,
                 (self.namespace, collection, codebase_path, operation, time.time()),
             )

@@ -38,7 +38,20 @@ def test_intent_round_trip_and_batch_state(tmp_path) -> None:
     assert store.bump_generation() == 2
 
 
-def test_mark_replaces_prior_operation_and_paths(tmp_path) -> None:
+def test_rebuild_keeps_unfinished_batch_until_collection_is_dropped(tmp_path) -> None:
+    db = tmp_path / "journal.db"
+    store = IndexIntentStore(db)
+    store.mark("codesearch_abc", "/repo", "index")
+    store.set_pending_paths("codesearch_abc", ["partial.py"])
+
+    store.mark("codesearch_abc", "/repo", "index")
+
+    intent = IndexIntentStore(db).get("codesearch_abc")
+    assert intent is not None
+    assert intent.pending_paths == ("partial.py",)
+
+
+def test_delete_supersedes_a_batch_but_not_vice_versa(tmp_path) -> None:
     store = IndexIntentStore(tmp_path / "journal.db")
     store.mark("codesearch_abc", "/old", "index")
     store.set_pending_paths("codesearch_abc", ["partial.py"])
@@ -50,6 +63,9 @@ def test_mark_replaces_prior_operation_and_paths(tmp_path) -> None:
     assert intent.codebase_path == "/new"
     assert intent.operation == "delete"
     assert intent.pending_paths == ()
+
+    store.mark("codesearch_abc", "/new", "index")
+    assert store.get("codesearch_abc") == intent
 
 
 def test_batch_state_requires_an_active_intent(tmp_path) -> None:

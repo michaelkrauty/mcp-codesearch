@@ -345,12 +345,18 @@ class QdrantStorage:
 
     async def list_preserved_collections(self) -> list[str]:
         """Discover retained generations without enrolling them in maintenance."""
-        names = await self._core.list_collections()
-        return [
-            name
-            for name in names
-            if name.startswith(("codesearch_", "csg_")) and not self.owns_collection(name)
-        ]
+        _, preserved = await self.collection_inventory()
+        return preserved
+
+    async def collection_inventory(self) -> tuple[list[str], list[str]]:
+        """Partition one snapshot into current and retained code indexes."""
+        current, preserved = [], []
+        for name in await self._core.list_collections():
+            if self.owns_collection(name):
+                current.append(name)
+            elif name.startswith(("codesearch_", "csg_")):
+                preserved.append(name)
+        return current, preserved
 
     async def get_dense_dim(self, name: str) -> int | None:
         """Return the dense-vector dimension recorded for an existing collection.
@@ -927,14 +933,9 @@ class QdrantStorage:
             max_token_len=self._TEXT_INDEX_MAX_TOKEN_LEN,
         )
         try:
-            client = await self._get_client()
-            for field in self._TEXT_INDEXED_PAYLOAD_FIELDS:
-                await client.create_payload_index(
-                    collection_name=collection,
-                    field_name=field,
-                    field_schema=params,
-                    wait=True,
-                )
+            await self._core.ensure_payload_indexes(
+                collection, [(field, params) for field in self._TEXT_INDEXED_PAYLOAD_FIELDS]
+            )
         except Exception as e:
             # Remember the failure so an unhealthy Qdrant isn't hammered
             # on every search; the next process retries.

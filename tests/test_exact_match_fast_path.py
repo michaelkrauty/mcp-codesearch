@@ -25,7 +25,8 @@ def _point(point_id: int, **payload) -> SimpleNamespace:
 def storage():
     s = QdrantStorage(url="http://localhost:9999")  # never contacted
     s._client_mock = AsyncMock()
-    s._get_client = AsyncMock(return_value=s._client_mock)  # type: ignore[method-assign]
+    s._client_mock.get_collection.return_value = SimpleNamespace(payload_schema={})
+    s._core._get_client = AsyncMock(return_value=s._client_mock)
     return s
 
 
@@ -116,6 +117,18 @@ class TestFastPathWiring:
 
 
 class TestEnsureTextIndexes:
+    async def test_existing_indexes_need_no_writes_on_next_start(self, storage):
+        client = storage._client_mock
+        assert await storage._ensure_text_indexes("col")
+        for call in client.create_payload_index.call_args_list:
+            client.get_collection.return_value.payload_schema[call.kwargs["field_name"]] = (
+                SimpleNamespace(params=call.kwargs["field_schema"])
+            )
+        storage._text_indexed_collections.clear()
+        client.create_payload_index.reset_mock()
+        assert await storage._ensure_text_indexes("col")
+        client.create_payload_index.assert_not_awaited()
+
     @pytest.mark.asyncio
     async def test_creates_four_indexes_once_per_collection(self, storage):
         storage._client_mock.scroll = AsyncMock(return_value=([], None))
@@ -335,7 +348,7 @@ class TestExactMatchEmptyQuery:
             results = await storage.exact_match_search(collection="c", query=q)
             assert results == []
         # Returned before any client/scroll work.
-        storage._get_client.assert_not_called()
+        storage._core._get_client.assert_not_called()
 
 
 class TestPunctuationEdgedQueries:

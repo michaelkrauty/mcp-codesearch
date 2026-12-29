@@ -330,7 +330,7 @@ async def test_legacy_unknown_metadata_is_preserved_and_never_stamped(
     await service._storage._core.store_metadata(legacy, {"codebase_path": str(root)})
     before = await snapshot(client, legacy)
     with pytest.raises(EmbeddingModelMismatchError):
-        await service._verify_embedding_model(legacy, str(root))
+        service._verify_embedding_model(legacy, await service._storage.get_metadata(legacy))
     await service.index(str(root))
     await service.repair_vocabulary(repair=True, full=True)
     assert await snapshot(client, legacy) == before

@@ -32,7 +32,8 @@ def _point(point_id: int, **payload) -> SimpleNamespace:
 def storage():
     s = QdrantStorage(url="http://localhost:9999")  # never contacted
     s._client_mock = AsyncMock()
-    s._get_client = AsyncMock(return_value=s._client_mock)  # type: ignore[method-assign]
+    s._client_mock.get_collection.return_value = SimpleNamespace(payload_schema={})
+    s._core._get_client = AsyncMock(return_value=s._client_mock)
     return s
 
 
