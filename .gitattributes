@@ -1,0 +1,2 @@
+src/mcp_codesearch/data/pieces.txt -text -diff linguist-generated
+src/mcp_codesearch/data/vectors.u8 binary

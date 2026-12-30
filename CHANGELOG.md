@@ -1,5 +1,35 @@
 # Changelog
 
+## [4.0.0] - 2026-12-30
+
+codesearch no longer needs Qdrant, an embedding server or a GPU. It has a new engine: one SQLite file for each codebase, and a static embedding model that is part of the package. The first search in a codebase takes seconds instead of minutes to days, depending on the embedding server. Later ones take about 0.13 seconds of CPU time instead of 1.5, and do not wait for embeddings after edits. Results are better too: with the subjects of 376 commits in Rich and pytest as queries, the first changed file has a mean reciprocal rank of 0.64 and 0.77, compared to 0.58 and 0.74 with the old engine and a transformer model.
+
+There is nothing to migrate: the first search builds the new index. What is left of the old one can be deleted: the Qdrant collections whose names start with `csg_` or `codesearch_`, and the files `codesearch_*.db` in the cache directory of vector-core. If you installed with the extra `tokenizer`, install again without it.
+
+### Added
+
+- `codesearch` shows the code of the first hits instead of their first six lines, and short functions as a whole, so that it seldom has to be read again.
+- `codesearch refs` shows each line that mentions a name, with the function or class it is in, first where the name is defined.
+- A path given with `-p` can be a file, or a directory that Git ignores.
+- `fn:Pool.reset` finds a method by its class. A quoted value of a filter can contain spaces. `scope:test` and `scope:impl` know the test modules in Rust files.
+- 75 languages and formats instead of 25, with definitions in 35 of them instead of 18.
+- A new work tree of a repository starts from the index of another one.
+- The index is in a temporary directory if the cache directory cannot be written, as in the sandbox of an agent.
+
+### Changed
+
+- The index covers a whole repository, also if the search is limited to a part of it. `-p .` limits it to the current directory; without `-p`, all of the repository is searched.
+- Several codebases are always searched for one common ranking.
+- Files up to 1 MB are indexed. The settings are `CODESEARCH_CACHE_DIR` and `CODESEARCH_MAX_FILE_SIZE_KB`. Those of vector-core have no effect any more.
+- `path:` also looks at the names of files, as `-path:` does. A phrase in quotes beside other words brings the code with it to the top.
+- `codesearch index --dry-run` lists all files. `codesearch status --all` lists the indexes. Those of codebases that are gone are deleted by themselves.
+- In JSON, a result has `file`, `path`, `start_line`, `end_line`, `language`, `kind`, `name`, `score` and `content`.
+
+### Removed
+
+- The options `--mode`, `--global`, `--prefix`, `--exclude`, `--format`, `--include-self`, `--include-definition`, `--repair-vocab`, `--apply`, `--full` and `--show-files`, and the command `collections`. Use `--files` for files instead of pieces, `-p` for a part of a codebase, and `-path:PART` to leave something out.
+- The MCP tools `index_codebase`, `index_status` and `manage_collections`, and the parameters `mode`, `global_ranking`, `path_prefix`, `exclude_paths`, `exclude_self` and `include_definition`. `path` of `code_search` takes a list instead of `paths`.
+
 ## [3.2.2] - 2026-12-29
 
 This release uses vector-core 2.0.3. Existing indexes need no rebuild.

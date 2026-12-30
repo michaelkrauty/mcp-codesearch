@@ -1,13 +1,3 @@
-"""Semantic code search using Qdrant and OpenAI-compatible embeddings (CLI and MCP server)."""
+"""Find code by what it does: a command line tool and an MCP server."""
 
-__version__ = "3.2.2"
-
-
-def main() -> None:
-    """Run the MCP server."""
-    from mcp_codesearch.server import main as _main  # noqa: PLC0415
-
-    _main()
-
-
-__all__ = ["main", "__version__"]
+__version__ = "4.0.0"
