@@ -130,9 +130,12 @@ class Store:
             is_sibling = meta["root"] == self.root or (common and meta["common"] == common)
             if is_sibling and not fresh and source is None and path.name.endswith(_SUFFIX):
                 source = _open_to_read(path)
+        rows = [("common", common), ("root", self.root), ("made", os.urandom(8).hex())]
         if source is None:
             source = sqlite3.connect(":memory:")
             source.executescript(_SCHEMA)
+            source.executemany("INSERT INTO meta VALUES (?, ?)", rows)
+            source.commit()
         # This replaces what is in the file, but not the file, which others can have open.
         with closing(source):
             try:
@@ -146,7 +149,6 @@ class Store:
                 self.db = _connect(self.path)
                 self.db.execute("PRAGMA journal_mode = WAL")
                 source.backup(self.db)
-        rows = [("common", common), ("root", self.root)]
         with self.writing():
             self.db.executemany("INSERT OR REPLACE INTO meta VALUES (?, ?)", rows)
 
@@ -231,6 +233,11 @@ class Store:
             yield
         finally:
             self.db.rollback()
+
+    def made(self) -> str | None:
+        """What tells this index from another one that has replaced it."""
+        row = self.db.execute("SELECT value FROM meta WHERE key = 'made'").fetchone()
+        return row[0] if row else None
 
     def known(self) -> dict[str, Known]:
         """The files in the index by path."""

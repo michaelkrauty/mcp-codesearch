@@ -445,6 +445,267 @@ def test_changes_in_repositories_inside(repo, tmp_path):
 
 
 # --------------------------------------------------------------------------- #
+# Definitions and their uses
+# --------------------------------------------------------------------------- #
+
+
+def places(query: str, **options: object) -> tuple[list[str], list[str]]:
+    """Where a name is defined and where it is used, as ``path:first`` and with names."""
+    found = ops.search(query, **options)  # type: ignore[arg-type]
+    uses = found.uses.hits if found.uses else []
+    return [f"{hit.path}:{hit.first}" for hit in found.hits], [
+        f"{hit.path}:{hit.first} {hit.name}" for hit in uses
+    ]
+
+
+APP = """from pool import (
+    WorkerPool,
+)
+
+POOL = WorkerPool()
+
+
+def start():
+    # WorkerPool
+    pool = WorkerPool()
+    return pool, WorkerPool
+"""
+
+
+def test_a_name_shows_its_definition_and_uses(project):
+    project.write("src/app.py", APP)
+    project.write("tests/test_pool.py", "def test_pool():\n    WorkerPool()\n")
+    project.write("docs/pool.md", "Use WorkerPool for this.\n")
+    app, test = ["src/app.py:5 POOL", "src/app.py:10 start"], ["tests/test_pool.py:2 test_pool"]
+    for query, uses in {
+        "WorkerPool": app + test,
+        "class:WorkerPool": app + test,
+        "WorkerPool scope:impl": app,
+        "WorkerPool path:src": app,
+        "class:Worker": [],
+        "class:WorkerPool threads": [],
+    }.items():
+        assert places(query) == (["src/pool.py:1"], uses)
+    found = project.find("WorkerPool", per_file=True)
+    assert found[0] == "src/pool.py:1" and "src/app.py:1" in found
+
+
+def test_a_plain_word_can_be_a_name_too(code):
+    code.write("shop.py", "def order(items):\n    return sum(items)\n")
+    code.write("cart.py", "def buy(order):\n    save(order)\n\n\ndef pay(cart):\n    order(cart)\n")
+    code.write("run.rb", "def ship(items)\n  order items\nend\n")
+    found, uses = places("order")
+    assert found[0] == "shop.py:1" and "cart.py:1" in found
+    assert uses == ["cart.py:6 pay", "run.rb:2 ship"]  # The other one is a variable.
+    for i in range(4):
+        code.write(f"more{i}.py", "def order(): pass\n")
+    assert places("order")[1] == []  # as this is what many things are called
+    assert ops.search("fn:order").uses
+
+
+@pytest.mark.parametrize(
+    ("file", "line"),
+    [
+        ("b.py", "trace(a)"),
+        ("b.py", "x = lib.trace(a)"),
+        ("b.py", "@trace\ndef g(): pass"),
+        ("b.py", "@lib.trace\ndef g(): pass"),
+        ("b.ts", "trace?.(a)"),
+        ("b.ts", "trace<Promise<string>>(a)"),
+        ("b.rs", "fn b() { trace::<u8>(a) }"),
+        ("b.rs", "fn b() { trace!(a) }"),
+    ],
+)
+def test_calls(code, file, line):
+    code.write("a.py", "def trace(): pass\n")
+    code.write(file, f"// trace, trace\n{line}\n")
+    (use,) = places("fn:trace")[1]
+    assert use.startswith(f"{file}:2 ")
+
+
+def test_operators(code):
+    code.write("meter.rb", "class Meter\n  def +(other)\n    self + other\n  end\nend\n")
+    assert places("fn:+") == (["meter.rb:2"], [])
+
+
+def test_the_definition_of_a_name_in_other_codebases(code, tmp_path):
+    library, app = str(tmp_path / "library"), str(tmp_path / "app")
+    code.write(f"{library}/widget.py", "class Widget: pass\n")
+    code.write(f"{library}/tests/test_widget.py", "def test_it(): Widget()\n")
+    code.write(f"{app}/main.py", "def run(): return Widget()\n")
+    for paths in ([library, app], [app, library]):
+        for query in ("Widget", "class:Widget"):
+            assert places(query, paths=paths) == (
+                ["widget.py:1"],
+                ["main.py:1 run", "tests/test_widget.py:1 test_it"],
+            )
+
+
+def test_what_other_codebases_have_like_a_name(code, tmp_path):
+    one, two = str(tmp_path / "one"), str(tmp_path / "two")
+    code.write(f"{one}/a.py", "def load(): pass\n")
+    code.write(f"{two}/b.py", "def loader(): return load()\n")
+    for paths in ([one, two], [two, one]):
+        assert places("fn:load", paths=paths) == (["a.py:1", "b.py:1"], ["b.py:1 loader"])
+        assert places("load", paths=paths) == (["a.py:1", "b.py:1"], ["b.py:1 loader"])
+    code.write(f"{one}/tests/widget.py", "class Widget: pass\n")
+    code.write(f"{two}/widget.py", "class Widget: pass\n")
+    for paths in ([one, two], [two, one]):
+        assert places("Widget", paths=paths)[0] == ["widget.py:1", "tests/widget.py:1"]
+
+
+def test_only_the_first_uses_are_shown(code):
+    code.write("a.py", "def used(): pass\n\n\ndef by_one(): used(); used()\n")
+    assert not ops.search("fn:used").uses.more
+    code.write("b.py", "".join(f"def by_{i}(): used()\n" for i in range(10)))
+    uses = ops.search("fn:used").uses
+    assert uses.more and len(uses.hits) == 10
+    assert ops.search("fn:used", ["a.py"]).uses.hits[0].name == "by_one"
+    assert ops.search("fn:used", ["b.py"]).uses is None  # as it is not defined there
+
+
+@pytest.mark.parametrize(
+    ("line", "is_use"),
+    [
+        ("pool.reset()", True),
+        ("self.worker_pool.reset()", True),
+        ("WorkerPool.reset(this)", True),
+        ("get_pool(1)?.reset()", True),
+        ("pools[0].reset()", True),
+        ("WorkerPool<Job>::reset()", True),
+        ("pool&.reset", True),
+        ("pool:reset()", True),
+        ("WorkerPool.prototype.reset.call(this)", True),
+        ("(await pool\n        .reset())", True),
+        ("connection.reset()", False),
+        ("self.reset()", False),
+        ("reset()", False),
+        ("print('pool.reset()')", False),
+    ],
+)
+def test_uses_of_a_method(project, line, is_use):
+    project.write("src/app.py", f"class App:\n    def run(self):\n        {line}\n")
+    for query in ("WorkerPool.reset", "fn:reset class:WorkerPool", "fn:WorkerPool.reset"):
+        definitions, uses = places(query)
+        assert definitions == ["src/pool.py:4"]
+        assert [use for use in uses if use.startswith("src/app.py")] == (
+            [f"src/app.py:{4 if '.reset())' in line else 3} App.run"] if is_use else []
+        )
+
+
+def test_uses_inside_of_a_class(code):
+    code.write(
+        "a.py",
+        "class Engine:\n"
+        "    def stop(self): self.stop()\n"
+        "    def a(self): self.stop()\n"
+        "    def b(self): super().stop()\n"
+        "    def c(self): stop()\n"
+        "    def d(self): x.stop()\n"
+        "    def e(self): stop = x\n",
+    )
+    code.write("b.py", "class SteamEngine(Engine):\n    def f(self): self.stop()\n")
+    code.write("c.py", "class Car:\n    def stop_engine(self): self.stop()\n")
+    _, uses = places("Engine.stop")
+    assert uses == [
+        "a.py:3 Engine.a",
+        "a.py:4 Engine.b",
+        "a.py:5 Engine.c",
+        "b.py:2 SteamEngine.f",
+    ]
+
+
+def test_uses_of_a_class_in_itself(code):
+    code.write("a.py", "class Node:\n    def copy(self): return Node()\n")
+    code.write("b.py", "def make(): return Node()\n")
+    code.write("vendor/c.py", "def make(): return Node()\n")
+    code.write("tests/d.py", "def make(): return Node()\n")
+    assert places("Node")[1] == [
+        "b.py:1 make",
+        "vendor/c.py:1 make",
+        "a.py:2 Node.copy",
+        "tests/d.py:1 make",
+    ]
+
+
+def test_the_class_of_a_method(code):
+    code.write("a.py", "class EnvLoader:\n    def load(self): pass\n")
+    code.write("api.py", "class Env:\n    def load(self): pass\n")
+    code.write("main.py", "def run(): Env.load()\n")
+    assert places("fn:load class:Env") == (["api.py:2", "a.py:2"], ["main.py:1 run"])
+    assert places("api.load") == places("Env.load") == (["api.py:2"], ["main.py:1 run"])
+
+
+def test_annotations_before_a_definition(code):
+    code.write(
+        "Api.java",
+        "class Api {\n  @Deprecated public void send() { send(); }\n"
+        '  @Named("open")\n  public void open() {}\n  void run() { send(); open(); }\n}\n',
+    )
+    assert places("Api.send") == (["Api.java:2"], ["Api.java:5 Api.run"])
+    assert places("Api.open") == (["Api.java:3"], ["Api.java:5 Api.run"])
+    assert [hit.first for hit in ops.references("open").hits] == [4, 3, 5]
+
+
+def test_an_imported_module_is_no_definition(code):
+    code.write("src/thing.js", "class Thing {}\nmodule.exports = Thing\n")
+    code.write("src/a.js", "const Thing =\n  require('./thing')\nfunction a() { new Thing() }\n")
+    assert places("Thing")[0] == ["src/thing.js:1"]
+    assert "src/a.js:3 a" in places("Thing")[1]
+
+
+def test_a_function_of_a_module(code):
+    code.write("src/pool.py", "def shrink(): pass\n")
+    code.write("src/view.py", "def shrink(): pass\n")
+    code.write("src/a.py", "def a(): shrink()\ndef b(): pool.shrink()\ndef c(): view.shrink()\n")
+    for query in ("pool.shrink", "fn:pool.shrink"):
+        assert places(query) == (["src/pool.py:1"], ["src/a.py:1 a", "src/a.py:2 b"])
+    # It is not known what this is, so the name is only one of the words.
+    assert "src/a.py:1" in places("numpy.shrink")[0]
+
+
+def test_tests_beside_the_code_are_the_last_to_use_it(code):
+    code.write("src/a.rs", RUST)
+    code.write("src/b.rs", "fn serve() { allocate(1..9); }\n")
+    code.write("tests/c.rs", "fn all_ports() { allocate(1..9); }\n")
+    code.write("examples/d.rs", "fn main() { allocate(1..9); }\n")
+    assert places("fn:allocate")[1] == [
+        "src/b.rs:1 serve",
+        "examples/d.rs:1 main",
+        "src/a.rs:10 tests.allocate_finds_a_free_port",
+        "tests/c.rs:1 all_ports",
+    ]
+
+
+def test_the_order_of_definitions(code):
+    long = "class Config:\n" + "    x = 1\n" * 30
+    code.write("a.py", long)
+    code.write("b/config.py", "class Config: pass\n")
+    code.write("b/other.py", "class Config:\n    x = 1\n\n" + long)
+    code.write("tests/config.py", long)
+    code.write(
+        "c.rs",
+        "impl Config { fn a() {} }\nimpl Read for Config {\n    fn b() {}\n}\nstruct Config;\n",
+    )
+    found, _ = places("Config")
+    assert found == ["b/config.py:1", "a.py:1", "b/other.py:4", "b/other.py:1", *found[4:]]
+    assert found[4:] == ["c.rs:5", "c.rs:2", "c.rs:1", "tests/config.py:1"]
+    assert places("class:Config")[0] == found
+    assert ops.search("Config", limit=3).notes == ["these are only the first 3"]
+
+
+def test_a_heading_is_no_definition(code):
+    code.write("README.md", "# Authentication\n\nSend a token.\n")
+    code.write("login.py", "def login(token):\n    # Authentication\n    check(token)\n")
+    assert set(code.find("Authentication")) == {"login.py:1", "README.md:1"}
+
+
+def test_definitions_with_one_name_on_one_line(code):
+    code.write("a.js", "class A { run() {} } function run() {}\n")
+    assert {hit.name for hit in ops.search("fn:run").hits} == {"A.run", "run"}
+
+
+# --------------------------------------------------------------------------- #
 # Similar code, references, and what is shown
 # --------------------------------------------------------------------------- #
 
@@ -483,11 +744,35 @@ def test_references(project):
     assert ops.references("reset", limit=1).notes == ["these are only the first 1"]
 
 
+def test_a_long_class_is_shown_by_its_members(code):
+    methods = "".join(
+        f"    @cached\n    def step_{i}(self):\n" + "        work()\n" * 9 for i in range(12)
+    )
+    head = '@final\nclass Engine:\n    """Does it."""\n\n    speed = 1\n\n'
+    code.write("a.py", head + methods)
+    (hit,) = ops.search("class:Engine").hits
+    assert (hit.first, hit.last, len(hit.lines)) == (1, 138, 18)
+    assert hit.text.startswith(
+        head + "...\n    def step_0(self):\n...\n    def step_1(self):\n...\n"
+    )
+    assert hit.lines[-1] == (129, "    def step_11(self):") and hit.text.endswith("\n...")
+    code.write("a.py", "def run():\n" + methods)
+    (hit,) = ops.search("fn:run").hits
+    assert [number for number, _ in hit.lines] == [*range(1, 101)]
+    code.write("a.py", "# About it\n" * 120 + "class Engine:\n    def stop(self): pass\n")
+    (hit,) = ops.search("class:Engine").hits
+    assert [number for number, _ in hit.lines] == [*range(101, 123)]
+    members = "".join(f"  @Override\n  void step{i}() {{\n    work();\n  }}\n" for i in range(30))
+    code.write("Engine.java", f"class Engine {{\n{members}}}\n")
+    (hit, _) = ops.search("class:Engine").hits
+    assert hit.lines[1] == (3, "  void step0() {") and len(hit.lines) == 31
+
+
 def test_long_texts_are_cut(code):
     code.write("a.py", "def long():\n" + "    step()\n" * 500 + f"wide = '{'x' * 5000}'\n")
     (hit,) = ops.search("fn:long").hits
-    lines = hit.text.split("\n")
-    assert (hit.first, hit.last, len(lines), lines[-1]) == (1, 501, 101, "... 401 more lines")
+    assert (hit.first, hit.last, len(hit.lines)) == (1, 501, 100)
+    assert hit.text.endswith("\n    step()\n...")
     (hit,) = ops.references("wide").hits
     assert len(hit.text) == 403
     code.write("b.py", "\n" * 9 + f"wide = '{'x ' * 500}' + needle + '{'y ' * 500}'\n")
@@ -498,7 +783,6 @@ def test_long_texts_are_cut(code):
 @pytest.mark.parametrize(
     ("query", "name"),
     [
-        ("Connection.reset", "Connection.reset"),
         ("close the socket", "Connection.reset"),
         ("join threads", "WorkerPool.shutdown"),
         ("runs jobs in threads", "WorkerPool"),

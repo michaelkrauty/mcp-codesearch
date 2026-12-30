@@ -13,9 +13,17 @@ from typing import NamedTuple
 
 from mcp_codesearch.index import model
 from mcp_codesearch.index.files import read_source
+from mcp_codesearch.index.languages import BARE_CALLS, DATA, PROSE, REQUIRE, grammar_of
 from mcp_codesearch.index.store import Store
 from mcp_codesearch.index.words import keywords, query_words, split, words
-from mcp_codesearch.search.rank import Candidate, importance, is_test, names_in, order
+from mcp_codesearch.search.rank import (
+    Candidate,
+    importance,
+    is_name,
+    is_test,
+    names_in,
+    order,
+)
 from mcp_codesearch.search.syntax import KINDS, Query, path_filter, qualified
 
 # How many hits by words are compared by meaning, for each hit to show, and at least.
@@ -27,13 +35,31 @@ _CLOSE = 0.35
 _SHORT = 50
 # What is shown of a long definition, in lines, and of a long line, in characters.
 _MOST_LINES = 100
+_HEAD = 20  # of a class, before its members
 _MOST_CHARACTERS = 400
+# How close a definition is that has exactly the wanted name, but not such an owner.
+_EXACT = 0.95
+# With more definitions than this, a plain word is no name to look for, but a description.
+_FEW = 3
+# What a name belongs to where it is used, such as ``pool`` in ``self.pool[0].name``.
+_BEFORE = re.compile(
+    r"(\w+)(?:\([^()]*\)|\[[^\[\]]*\]|(?:::)?<[^<>]*>)*(?:\.prototype)?"
+    r"[?!&]*\s*(?:(?:\.|::|->)\s*|:)[#$]?\Z"
+)
+_CALL = re.compile(r"(?:!|\?\.)?\s*\(|(?:::)?<(?:[^<>()]|<[^<>()]*>)*>\s*\(")
+_DECORATOR = re.compile(r"@[\w.]*\Z")
+_ANNOTATIONS = re.compile(r"\s*(?:@[\w.]+(?:\([^()]*\))?\s*|\[[^\[\]]*\]\s*)+")
+# What stands for the object or the type itself in a method.
+_SELF = frozenset("cls self Self static super this".split())
 # How many files to keep in memory.
 _MOST_TEXTS = 100
 
 
 class Hit(NamedTuple):
-    """Lines of a file, and the definition that they are, begin with or belong to."""
+    """Lines of a file, and the definition that they are, begin with or belong to.
+
+    Not all of them are in ``lines``, which has each with its number, if there are many.
+    """
 
     root: str
     path: str
@@ -43,7 +69,17 @@ class Hit(NamedTuple):
     kind: str | None
     name: str | None
     score: float
-    text: str
+    lines: list[tuple[int, str]]
+
+    @property
+    def text(self) -> str:
+        """The lines, with dots in place of those that are left out."""
+        text = []
+        before = self.first - 1
+        for number, line in self.lines:
+            text += ["..."] * (number > before + 1) + [line]
+            before = number
+        return "\n".join(text + ["..."] * (before < self.last))
 
     @property
     def file(self) -> str:
@@ -86,10 +122,20 @@ class _Symbol(NamedTuple):
         return f"{self.parent}.{self.name}" if self.parent else self.name
 
 
+class Name(NamedTuple):
+    """A name that a query consists of, and what its definitions tell about the uses."""
+
+    name: str
+    owners: frozenset[str]  # What it belongs to, if the query tells that.
+    is_free: bool  # It can also be used without its owner.
+    is_plain: bool  # It is a word that variables have as well, so that only calls count.
+
+
 class Engine:
     """Searches in the files of a codebase that a query and the other filters admit.
 
-    Every search yields the best hits first.
+    Every search yields the best hits first. If the query is a ``name`` that is defined in
+    another codebase, this one only has uses of it.
     """
 
     def __init__(
@@ -102,12 +148,16 @@ class Engine:
         parts: Collection[str] = ("",),
         language: str | None = None,
         changed: Collection[str] | None = None,
+        name: Name | None = None,
     ) -> None:
         self._store = store
         self._query = query
         self._most = max(_BY_WORDS * limit, _LEAST)
         self._per_file = per_file
         self.is_cut_off = False  # whether there are more hits than those that are ranked
+        self.is_exact = name is not None  # whether all hits are definitions of the name
+        self.name = name
+        self._defined: frozenset[_Symbol] = frozenset()
         self._lines: dict[int, list[str]] = {}
         rows = store.db.execute("SELECT id, path, language FROM files")
         self._files = {file: (path, language) for file, path, language in rows}
@@ -149,6 +199,21 @@ class Engine:
         if query.function or query.type:
             yield from self._definitions(text)
             return
+        if self.name:
+            return
+        shown: defaultdict[int, list[tuple[int, int]]] = defaultdict(list)
+        if not query.phrases and not self._per_file:
+            symbols = self._named_exactly(text)
+            self.is_exact = is_name(text) and bool(symbols)
+            if not self.is_exact and len(symbols) > _FEW:
+                symbols = []
+            self._define(text, symbols)
+            for symbol in symbols:
+                shown[symbol.file].append((symbol.first, symbol.last))
+                place = symbol.file, symbol.first, symbol.last
+                yield self._hit(*place, symbol, self._importance(*place))
+            if self.is_exact:
+                return
         if self._tests is not None:
             rows = self._store.db.execute("SELECT id, file, first, last FROM chunks")
             pieces = {piece for piece, *place in rows if self._is_test(*place) is self._tests}
@@ -160,12 +225,11 @@ class Engine:
             found = chain(found, (item for item in others if item[0].id not in exact))
         wanted = {*query_words(text)}
         focus = _pattern(query.phrases[0]) if query.phrases else None
-        shown: defaultdict[int, list[tuple[int, int]]] = defaultdict(list)
         for piece, score in found:
-            symbol = self._main_symbol(piece, wanted)
+            part = self._main_symbol(piece, wanted)
             start, end = first, last = piece.first, piece.last
-            if symbol:  # Most of a function is hard to understand without the rest.
-                first, last = symbol.first, symbol.last
+            if part:  # Most of a function is hard to understand without the rest.
+                first, last = part.first, part.last
                 if max(end, last) - min(start, first) < _SHORT:
                     start, end = min(start, first), max(end, last)
             if any(before <= first and last <= after for before, after in shown[piece.file]):
@@ -173,10 +237,11 @@ class Engine:
             shown[piece.file].append((start, end))
             # What has the phrases comes first, also among the hits in other codebases.
             total = score + (piece.id in exact)
-            yield self._hit(piece.file, start, end, symbol, total, focus)
+            yield self._hit(piece.file, start, end, part, total, focus)
 
     def _definitions(self, text: str) -> Iterator[Hit]:
         """The definitions with the wanted name, the closest to it or to a text first."""
+        name = self._query.function
         patterns = [_pattern(phrase) for phrase in self._query.phrases]
         wanted = {*query_words(text)}
         vector = model.embed(words(text))
@@ -194,6 +259,11 @@ class Engine:
                     score += model.closest(vector, [(0, own)])[0][1] / 2
                 score += bool(patterns) and is_exact
             scored.append((score, symbol))
+        best = max((score for score, _ in scored), default=0)
+        if not text and best >= _EXACT:
+            self.is_exact = True
+            exact = [symbol for score, symbol in scored if score == best]
+            self._define(".".join(filter(None, [self._query.type, name])), exact)
         for score, symbol in sorted(scored, key=lambda item: item[0], reverse=True):
             yield self._hit(symbol.file, symbol.first, symbol.last, symbol, score)
 
@@ -204,6 +274,7 @@ class Engine:
         """
         query = self._query
         owner, name = qualified(query.function or query.type)
+        wanted = owner or (query.type if query.function else "")
         condition, kinds = _among("kind", KINDS["function" if query.function else "class"])
         rows = self._store.db.execute(
             f"SELECT symbols.* FROM symbols JOIN files ON files.id = file WHERE {condition} "
@@ -225,14 +296,71 @@ class Engine:
             close = 0.9 if here == there else 0.8 if here.startswith(there) else 0.7
             if symbol.name == name:
                 close = 1.0
-            if owner and not _is_in(symbol.parent, owner):
-                close -= 0.05
-            path, _ = self._files[symbol.file]
-            found.append(
-                (-close, -importance(path, is_test), len(here), path, symbol.first, symbol)
-            )
-        for close, *_, symbol in sorted(found):
-            yield symbol, -close
+            if wanted and not _is_in(symbol.parent, wanted):
+                close -= 1 - _EXACT
+            found.append((symbol, close))
+        yield from sorted(found, key=lambda item: (-item[1], self._place(item[0])))
+
+    def _named_exactly(self, text: str) -> list[_Symbol]:
+        """The definitions of ``name``, or of ``owner.name`` in a type or module."""
+        owner, name = qualified(text)
+        rows = self._store.db.execute(
+            "SELECT * FROM symbols WHERE name = ? COLLATE NOCASE AND name = ? "
+            "AND kind != 'section'",
+            (name, name),
+        )
+        kinds = KINDS.get(self._query.scope)
+        symbols = [
+            symbol
+            for symbol in map(_Symbol._make, rows)
+            if (self._among is None or symbol.chunk in self._among)
+            and (kinds is None or symbol.kind in kinds)
+            and self._tests in (None, self._is_test(symbol.file, symbol.first, symbol.last))
+            and not (symbol.kind == "constant" and self._is_import(symbol))
+        ]
+        if owner:
+            module = owner.rpartition(".")[2]
+            symbols = [s for s in symbols if _is_in(s.parent, owner)] or [
+                s for s in symbols if module in re.split(r"[/.]", self._files[s.file][0])
+            ]
+        return sorted(symbols, key=self._place)
+
+    def _is_import(self, symbol: _Symbol) -> bool:
+        """Whether a constant stands for a module, as in ``const fs = require("fs")``."""
+        return REQUIRE.match(self._source(symbol.file, symbol.own, symbol.last)) is not None
+
+    def _define(self, text: str, symbols: list[_Symbol]) -> None:
+        """Note what a name means that has these definitions."""
+        owner, name = qualified(text)
+        if not symbols:
+            return
+        self._defined = frozenset(symbols)
+        owners = [owner, *(symbol.parent for symbol in symbols)] if owner else []
+        kinds = {symbol.kind for symbol in symbols}
+        self.name = Name(
+            name,
+            frozenset(owner.rpartition(".")[2] for owner in owners if owner),
+            any(symbol.parent is None for symbol in symbols),
+            not owner and not is_name(name) and kinds <= {*KINDS["function"], "constant"},
+        )
+
+    def _place(self, symbol: _Symbol) -> tuple[object, ...]:
+        """The place of a definition among others that fit a query as well as it does.
+
+        A file is often called like what matters most in it, and long definitions matter
+        more than short ones, such as the parts of a class that are in other files.
+        """
+        path, _ = self._files[symbol.file]
+        return (
+            -self._importance(symbol.file, symbol.first, symbol.last),
+            len(symbol.name),
+            _singular(path.rpartition("/")[2].rpartition(".")[0]) != _singular(symbol.name),
+            symbol.parent is not None,
+            symbol.kind == "impl",
+            symbol.first - symbol.last,
+            path,
+            symbol.first,
+        )
 
     def _containing(self, phrases: Iterable[str]) -> set[int]:
         """The pieces with every phrase."""
@@ -349,7 +477,106 @@ class Engine:
     def references(self, name: str) -> Iterator[Hit]:
         """Find the lines with a name, first where it is defined, and tests and texts last."""
         owner, name = qualified(name)
-        pattern = re.compile(rf"(?<!\w){re.escape(name)}(?!\w)")
+        pattern = _word(name)
+        files = self._files_with(name)
+        defining = self._numbers("SELECT file FROM symbols WHERE name", [name])
+        definitions: defaultdict[int, set[int]] = defaultdict(set)
+        for file in files:
+            for symbol in self._symbols(file) if file in defining else ():
+                if symbol.name == name and (line := self._line_of(symbol)):
+                    definitions[file].add(line)
+                    if not owner or _is_in(symbol.parent, owner):
+                        yield self._hit(file, line, line, symbol, 1.0, pattern)
+        for file in files:
+            numbers = _matching(self._text_lines(file), pattern)
+            for number, around in self._around(file, numbers):
+                if number not in definitions[file]:
+                    innermost = around[-1] if around else None
+                    yield self._hit(file, number, number, innermost, 1.0, pattern)
+
+    def uses(self) -> Iterator[Hit]:
+        """Find where the code uses what the query names, if that is defined.
+
+        There is one line for each function or the like that does. Those in the definitions
+        themselves come later, and those in tests last.
+        """
+        if self.name is None or self._per_file:
+            return
+        pattern = _word(self.name.name)
+        later: list[Hit] = []
+        for file in self._files_with(self.name.name):
+            only_tests = is_test(self._files[file][0])
+            if only_tests:
+                yield from sorted(later, key=lambda hit: -hit.score)
+                later.clear()
+            for number, around in self._uses_in(file, self.name):
+                in_test = self._is_test(file, number, number)
+                if self._tests not in (None, in_test):
+                    continue
+                score = 0.3 if in_test else 1.0 if self._defined.isdisjoint(around) else 0.9
+                symbol = around[-1] if around else None
+                hit = self._hit(file, number, number, symbol, score, pattern)
+                if score < 1 and not only_tests:
+                    later.append(hit)
+                else:
+                    yield hit
+        yield from sorted(later, key=lambda hit: -hit.score)
+
+    def _uses_in(self, file: int, name: Name) -> Iterator[tuple[int, list[_Symbol]]]:
+        """The first line in each definition of a file that uses a name, and what is around it."""
+        from mcp_codesearch.index.parse import Code  # noqa: PLC0415 - slow to load
+
+        path, language = self._files[file]
+        if language in PROSE | DATA:
+            return
+        pattern = _word(name.name)
+        lines = self._text_lines(file)
+        code = Code(lines, grammar_of(path, language))
+        seen = set()
+        for number, around in self._around(file, _matching(lines, pattern)):
+            symbol = around[-1] if around else None
+            if symbol in seen or (
+                symbol and symbol.name == name.name and number == self._line_of(symbol)
+            ):
+                continue
+            for match in pattern.finditer(lines[number - 1]):
+                if self._is_use(file, number, match, symbol) and code.is_at(number, match.start()):
+                    seen.add(symbol)
+                    yield number, around
+                    break
+
+    def _is_use(self, file: int, number: int, match: re.Match[str], symbol: _Symbol | None) -> bool:
+        """Whether a name in a line seems to be the wanted one, by what is around it."""
+        assert self.name
+        line = match.string
+        is_call = (
+            _CALL.match(line, match.end()) is not None
+            or self._files[file][1] in BARE_CALLS
+            or _DECORATOR.search(line[: match.start()]) is not None
+        )
+        if self.name.is_plain and not is_call:
+            return False
+        if not self.name.owners:
+            return True
+        lines = self._text_lines(file)
+        text = "\n".join([*lines[max(number - 3, 0) : number - 1], line[: match.start()]])
+        before = _BEFORE.search(text[-200:])
+        owners = self.name.owners
+        if before and before[1] not in _SELF:
+            return any(not _parts(owner).isdisjoint(_parts(before[1])) for owner in owners)
+        if before is None and self.name.is_free:
+            return True  # as it can be imported from its module
+        if symbol is None or not (before or is_call):
+            return False
+        around = symbol.parent if symbol.kind in KINDS["function"] else symbol.title
+        # A subclass is often called like its parent, as in ``ThreadPool`` for ``Pool``.
+        ends = {_singular(split(part)[-1]) for part in (around or "").split(".")}
+        return any(_singular(split(owner)[-1]) in ends for owner in owners)
+
+    def _files_with(self, name: str) -> list[int]:
+        """The files with a name, those first that matter most, and tests last."""
+        if not query_words(name):  # such as an operator
+            return []
         condition, pieces = _among("+rowid", self._among)
         rows = self._store.db.execute(
             f"SELECT rowid FROM words WHERE words MATCH ? AND {condition}",
@@ -357,34 +584,29 @@ class Engine:
         )
         files = self._numbers("SELECT file FROM chunks WHERE id", [row[0] for row in rows])
 
-        def distance(file: int) -> tuple[float, str]:
-            return -self._importance(file, 0, 0), self._files[file][0]
+        def place(file: int) -> tuple[object, ...]:
+            path = self._files[file][0]
+            return is_test(path), -self._importance(file, 0, 0), path
 
-        ordered = sorted(files, key=distance)
-        defining = self._numbers("SELECT file FROM symbols WHERE name", [name])
-        definitions: defaultdict[int, set[int]] = defaultdict(set)
-        for file in ordered:
-            for symbol in self._symbols(file) if file in defining else ():
-                if symbol.name == name and (line := self._line_of(symbol, pattern)):
-                    definitions[file].add(line)
-                    if not owner or _is_in(symbol.parent, owner):
-                        yield self._hit(file, line, line, symbol, 1.0, pattern)
-        for file in ordered:
-            around: list[_Symbol] = []
-            coming = deque(self._symbols(file))
-            for number, text in enumerate(self._text_lines(file), 1):
-                while coming and coming[0].first <= number:
-                    around.append(coming.popleft())
-                if number not in definitions[file] and pattern.search(text):
-                    around = [symbol for symbol in around if symbol.last >= number]
-                    innermost = around[-1] if around else None
-                    yield self._hit(file, number, number, innermost, 1.0, pattern)
+        return sorted(files, key=place)
 
-    def _line_of(self, symbol: _Symbol, pattern: re.Pattern[str]) -> int | None:
+    def _around(self, file: int, numbers: Iterable[int]) -> Iterator[tuple[int, list[_Symbol]]]:
+        """The definitions around each of some lines, which are in order, from outer to inner."""
+        around: list[_Symbol] = []
+        coming = deque(self._symbols(file))
+        for number in numbers:
+            while coming and coming[0].first <= number:
+                around.append(coming.popleft())
+            around = [symbol for symbol in around if symbol.last >= number]
+            yield number, around
+
+    def _line_of(self, symbol: _Symbol) -> int | None:
         """The line with the name of a definition, which annotations can be before."""
-        lines = self._text_lines(symbol.file)[: symbol.last]
-        for number, line in enumerate(lines[symbol.own - 1 :], symbol.own):
-            if pattern.search(line) and not line.lstrip().startswith(("@", "[")):
+        pattern = _word(symbol.name)
+        lines = self._text_lines(symbol.file)[symbol.own - 1 : symbol.last]
+        for number, line in enumerate(lines, symbol.own):
+            annotations = _ANNOTATIONS.match(line)
+            if pattern.search(line, annotations.end() if annotations else 0):
                 return number
         return None
 
@@ -460,12 +682,25 @@ class Engine:
     ) -> Hit:
         """Show some lines. ``focus`` is what has to be seen of a long one."""
         path, language = self._files[file]
-        lines = [_clip(line, focus) for line in self._text_lines(file)[start - 1 : end]]
-        if (rest := len(lines) - _MOST_LINES) > 0:
-            lines[_MOST_LINES:] = [f"... {rest} more lines"]
+        numbers = list(range(start, end + 1))
+        if len(numbers) > _MOST_LINES:
+            members = [
+                member
+                for member in self._symbols(file)
+                if symbol
+                and symbol.kind not in KINDS["function"]
+                and member.parent == symbol.title
+                and start < member.first <= end
+            ]
+            if symbol and members:  # Of a long class, the beginning and its members tell most.
+                head = min(members[0].first, symbol.own + _HEAD)
+                named = (self._line_of(member) or member.own for member in members)
+                numbers = sorted({*range(max(start, symbol.own - _HEAD), head), *named})
+            numbers = numbers[:_MOST_LINES]
+        text = self._text_lines(file)
+        lines = [(n, _clip(text[n - 1], focus)) for n in numbers if n <= len(text)]
         kind, name = (symbol.kind, symbol.title) if symbol else (None, None)
-        text = "\n".join(lines)
-        return Hit(self._store.root, path, start, end, language, kind, name, score, text)
+        return Hit(self._store.root, path, start, end, language, kind, name, score, lines)
 
     def _source(self, file: int, start: int, end: int) -> str:
         """Some lines of a file."""
@@ -497,6 +732,22 @@ def _is_changed(path: str, changed: Collection[str]) -> bool:
 def _is_in(parent: str | None, owner: str) -> bool:
     """Whether ``Outer.Inner`` ends with ``Inner``, for example."""
     return f".{parent}".endswith(f".{owner}")
+
+
+def _parts(name: str) -> set[str]:
+    """The words by which something can be known to be an instance of a type, or many."""
+    whole, *parts = split(name)
+    return {_singular(whole), *(_singular(part) for part in parts if len(part) > 2)}
+
+
+def _word(name: str) -> re.Pattern[str]:
+    """What finds a name, but not as a part of another one."""
+    return re.compile(rf"(?<!\w){re.escape(name)}(?!\w)")
+
+
+def _matching(lines: list[str], pattern: re.Pattern[str]) -> Iterator[int]:
+    """The numbers of the lines in which something is found."""
+    return (number for number, line in enumerate(lines, 1) if pattern.search(line))
 
 
 def _pattern(phrase: str) -> re.Pattern[str]:

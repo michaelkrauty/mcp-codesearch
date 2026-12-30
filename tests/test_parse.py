@@ -2,12 +2,13 @@
 
 from __future__ import annotations
 
+import re
 import time
 
 import pytest
 
 from mcp_codesearch.index.languages import DEFINITIONS, EXTENSIONS, PATTERNS, grammar_of
-from mcp_codesearch.index.parse import _language, _query, parse
+from mcp_codesearch.index.parse import Code, _language, _query, parse
 
 
 def symbols(language: str, source: str, path: str = "x") -> list[str]:
@@ -254,3 +255,52 @@ def test_many_sections_take_no_longer_each():
 def test_small_functions_share_a_piece():
     source = "".join(f"def f{i}(): pass\n\n" for i in range(12))
     assert len(parse(source.encode(), "python", "python")[0]) == 1
+
+
+# Sources in which each line has the name Foo, and the numbers of those where code uses it
+MENTIONS = {
+    "python": (
+        'import Foo\nfrom x import (  # Foo\n    Foo)\n"""Foo\nFoo"""\n__all__ = ["Foo"]\n'
+        'a = f"{Foo.b} c"\ndef f(a: Foo): pass\n@Foo.b\ndef g(): return "Foo", Foo\n',
+        [7, 8, 9, 10],
+    ),
+    "typescript": (
+        'import { Foo } from "x";\nexport { Foo };\nexport * as Foo from "x";\n'
+        "export default Foo;\n// Foo\n/* é\n */ // Foo\nconst a = `Foo`, b = /Foo/;\n"
+        "const a = `${Foo.a}`;\nexport class Bar extends Foo {}\nlet é = 'é', b = Foo;\n",
+        [9, 10, 11],
+    ),
+    "javascript": (
+        'const { Foo } = require("Foo");\nconst { Foo: a } =\n  await import("Foo");\n'
+        'const { a: b = Foo } = c;\nfunction d() { const a = require("a"); Foo(a); }\n',
+        [4, 5],
+    ),
+    "tsx": ("a = <b>Foo</b>;\na = <b c='Foo' />;\na = <Foo />;\n", [3]),
+    "rust": (
+        "use a::{\n    Foo, b::Foo};\npub use a::Foo;\n/// Foo\n/* Foo */\n"
+        'println!("Foo");\n#[derive(Foo)]\nfn b() -> Vec<Foo> {}\nfn c() { vec![Foo] }\n',
+        [7, 8, 9],
+    ),
+    "go": ('package Foo\nimport (\n\tFoo "x"\n)\nvar a = `Foo`\nvar a = Foo{}\n', [6]),
+    "c": (
+        '#include "Foo.h"\n/*\n * Foo\n */\nchar *a = "Foo";\n#define A(x) Foo(x)\nFoo a;\n',
+        [6, 7],
+    ),
+    "java": ("package a.Foo;\nimport a.Foo;\n/** Foo */\nclass A extends Foo {}\n", [4]),
+    "csharp": ("using Foo;\nclass A { void B() { using var a = new Foo(); } }\n", [2]),
+    "ruby": ("# Foo\na = 'Foo'\nb = \"#{Foo}\"\nFoo.new :c\nd :Foo\n", [3, 4, 5]),
+    "a language without a grammar": ("# Foo\nFoo()\n", [1, 2]),
+}
+
+
+@pytest.mark.parametrize("language", MENTIONS)
+def test_where_a_name_is_used(language):
+    source, expected = MENTIONS[language]
+    lines = source.split("\n")
+    code = Code(lines, language)
+    used = [
+        number
+        for number, line in enumerate(lines, 1)
+        if any(code.is_at(number, match.start()) for match in re.finditer("Foo", line))
+    ]
+    assert used == expected

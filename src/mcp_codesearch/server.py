@@ -81,7 +81,7 @@ async def _answer(
     if output_format == "json":
         return render.as_json(result)
     notes = "".join(f"\n\nNote: {note}" for note in result.notes)
-    return (layout(result.hits) + notes).lstrip("\n")
+    return (layout(result) + notes).lstrip("\n")
 
 
 @server.tool(structured_output=False, annotations=_READ_ONLY)
@@ -95,8 +95,9 @@ async def code_search(
 ) -> str:
     """Find code by what it does, by name or by exact text. The index updates itself.
 
-    A query is a description, a name, or both. It can contain fn:NAME and class:NAME for
-    definitions, path:PART, -path:PART and file:GLOB for places, and scope:test or
+    A query is a description, a name, or both. A name alone, such as WorkerPool.reset,
+    shows its definition and where that is used. A query can contain fn:NAME and class:NAME
+    for definitions, path:PART, -path:PART and file:GLOB for places, and scope:test or
     scope:impl. A query in double quotes finds exact text.
 
     path is a codebase or a part of one, or a list of them; the default is the Git
@@ -136,7 +137,7 @@ async def find_references(
     language: str | None = None,
     output_format: OutputFormat = "text",
 ) -> str:
-    """Find the lines that mention a function, class or the like, and what they are part of."""
+    """Find all lines that mention a function, class or the like, and what they are part of."""
     search = functools.partial(ops.references, name, path, limit=_checked(limit), language=language)
     return await _answer(output_format, render.lines, search)
 

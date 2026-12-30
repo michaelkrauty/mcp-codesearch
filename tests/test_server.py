@@ -38,7 +38,10 @@ async def test_searches(project):
         found = await text(
             client, "code_search", query="Pool.reset", path=["main.py", "pool.py"], limit=1
         )
-        assert found.startswith("pool.py:1-3  ")
+        assert found == (
+            "pool.py:2-3  function Pool.reset\n2      def reset(self):\n"
+            "3          self.jobs.clear()\n\nused here:\nmain.py:2: pool.reset()"
+        )
         found = await text(client, "find_references", name="reset")
         assert found == "pool.py:2: def reset(self):  [Pool.reset]\nmain.py:2: pool.reset()"
         found = await text(client, "find_similar", code="def reset(self): self.jobs.empty()")

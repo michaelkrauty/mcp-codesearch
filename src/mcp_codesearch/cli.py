@@ -30,6 +30,7 @@ usage: codesearch [search] QUERY... [-p PATH] [-n N] [-l LANG] [--since WHEN]
 _SYNTAX = """\
 query syntax:
   retry with backoff        code about this; names in the query count more
+  WorkerPool.reset          the definition of a name, and where it is used
   fn:NAME, class:NAME       definitions whose name contains NAME
   '"exact phrase"'          exact text; the shell needs the outer quotes
   path:PART, -path:PART     only, or not, where the path contains PART
@@ -188,7 +189,7 @@ def _show(args: argparse.Namespace, result: Any, layout: Callable[..., str]) -> 
     elif result.hits:
         color = not args.no_color and not os.environ.get("NO_COLOR") and sys.stdout.isatty()
         paint = render.colored if color else render.plain
-        print((render.files if args.files else layout)(result.hits, paint))
+        print((render.files if args.files else layout)(result, paint))
 
 
 def _index(args: argparse.Namespace) -> None:

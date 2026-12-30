@@ -1,6 +1,6 @@
 [project]
 name = "mcp-codesearch"
-version = "4.0.0"
+version = "4.1.0"
 description = "Find code by what it does: a command line tool and an MCP server without other services"
 readme = "README.md"
 license = "Apache-2.0"
@@ -19,11 +19,8 @@ dependencies = [
 Homepage = "https://github.com/michaelkrauty/mcp-codesearch"
 Repository = "https://github.com/michaelkrauty/mcp-codesearch"
 
-# A dependency group rather than an extra: `uv sync` installs it by default,
-# so `uv run pytest` finds pytest in the project environment. As an extra it
-# was omitted unless `--extra dev` was passed, and uv then fell through to
-# whatever pytest was on PATH, which runs the suite against a different
-# interpreter and a different installed vector-core than the project pins.
+# A dependency group rather than an extra: `uv sync` installs it by default, so
+# `uv run pytest` does not run whatever pytest is on PATH.
 [dependency-groups]
 dev = [
     "pytest>=8.0.0",

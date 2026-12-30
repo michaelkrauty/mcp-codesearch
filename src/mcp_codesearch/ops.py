@@ -17,12 +17,14 @@ from mcp_codesearch.index.languages import ALIASES, NAMES, language_of
 from mcp_codesearch.index.store import Busy, Store, is_damage, summarize
 from mcp_codesearch.index.update import pending, update
 from mcp_codesearch.index.words import words
-from mcp_codesearch.search.engine import Engine, Found, Hit, first
+from mcp_codesearch.search.engine import Engine, Found, Hit, Name, first
 from mcp_codesearch.search.syntax import Query, parse, qualified
 
 # How long to wait for another process that is updating the index, in seconds. Most
 # codebases are indexed from scratch in less.
 _PATIENCE = 30
+# How many uses to show with a definition.
+_USES = 10
 
 
 class Result(NamedTuple):
@@ -31,6 +33,7 @@ class Result(NamedTuple):
     hits: list[Hit]
     more: bool
     notes: list[str]
+    uses: Found | None = None  # of the name that the query consists of
 
 
 # --------------------------------------------------------------------------- #
@@ -106,6 +109,16 @@ class _Scope(NamedTuple):
     per_file: bool
 
 
+class _Answer(NamedTuple):
+    """What there is to know about a question in one codebase."""
+
+    found: Found
+    uses: Found
+    is_exact: bool  # Every hit counts.
+    name: Name | None  # that the query consists of, if it is defined here
+    left_out: list[str]  # parts that are not in the index
+
+
 def _ask(
     paths: Sequence[str | None],
     question: Callable[[Engine], Iterable[Hit]],
@@ -115,59 +128,86 @@ def _ask(
 ) -> Result:
     """Bring the indexes of codebases up to date, and ask them a question.
 
-    ``exact`` tells that every hit counts. Other searches nearly always find more, which is
-    of less and less use.
+    ``exact`` tells that every hit counts, as it does for a name. Other searches nearly
+    always find more, which is of less and less use.
     """
     language = _known_language(scope.language) if scope.language else None
     notes: list[str] = []
 
-    def answer(store: Store, parts: list[str]) -> tuple[Found, list[str]]:
-        """The hits in some parts of a codebase, and which parts are not in its index."""
-        try:
-            update(store, wait=_PATIENCE)
-        except Busy as e:
-            notes.append(f"{e}, so the results can be incomplete or out of date")
+    def answer(store: Store, parts: list[str], name: Name | None = None) -> _Answer:
         changed = changed_files(store.root, scope.since) if scope.since else None
-        with store.reading():
-            known = [part for part in parts if not part or store.has(part)]
-            engine = Engine(
-                store,
-                scope.query,
-                limit=scope.limit,
-                per_file=scope.per_file,
-                parts=known,
-                language=language,
-                changed=changed,
-            )
-            found = first(question(engine), scope.limit, per_file=scope.per_file)
-            found = found._replace(more=found.more or engine.is_cut_off)
-        return found, [part for part in parts if part not in known]
+        is_busy = False
+        while True:
+            made = store.made()
+            try:
+                update(store, wait=_PATIENCE)
+            except Busy as e:
+                is_busy = True
+                notes.append(f"{e}, so the results can be incomplete or out of date")
+            with store.reading():
+                # Another process can have replaced it by a new one, which is still empty.
+                if is_busy or store.made() == made:
+                    return look(store, parts, changed, name)
+
+    def look(
+        store: Store, parts: list[str], changed: set[str] | None, name: Name | None
+    ) -> _Answer:
+        known = [part for part in parts if not part or store.has(part)]
+        engine = Engine(
+            store,
+            scope.query,
+            limit=scope.limit,
+            per_file=scope.per_file,
+            parts=known,
+            language=language,
+            changed=changed,
+            name=name,
+        )
+        found = first(question(engine), scope.limit, per_file=scope.per_file)
+        return _Answer(
+            found._replace(more=found.more or engine.is_cut_off),
+            first(engine.uses(), _USES),
+            exact or engine.is_exact,
+            engine.name,
+            [part for part in parts if part not in known],
+        )
 
     places: dict[str, list[str]] = {}
     for path in paths or [None]:
         root, part = locate(path)
         places.setdefault(root, []).append(part)
-    answers = []
-    for root, parts in places.items():
-        found, left_out = with_index(root, partial(answer, parts=parts))
-        answers.append(found)
-        for part in left_out:  # The repository ignores it, but it has been asked for.
+    asked = [*places.items()]
+    answers: list[_Answer] = []
+    for root, parts in asked:
+        answers.append(with_index(root, partial(answer, parts=parts)))
+        for part in answers[-1].left_out:  # The repository ignores it, but it was asked for.
             place = Path(root, part)
             if not place.is_dir():
                 problem = "it is ignored, too large or not source code"
                 raise CodesearchError(f"{place} is not indexed: {problem}")
-            answers.append(with_index(str(place), partial(answer, parts=[""]))[0])
+            asked.append((str(place), [""]))
 
-    ranked = sorted((hit for found in answers for hit in found.hits), key=lambda hit: -hit.score)
-    # A repository can be inside of another one.
-    hits = list({(hit.file, *hit[2:4], hit.name): hit for hit in ranked}.values())
-    more = len(hits) > scope.limit or any(found.more for found in answers)
-    hits = hits[: scope.limit]
+    # What is defined in one codebase can be used in the others.
+    named = next((answer for answer in answers if answer.name), None)
+    for i, (root, parts) in enumerate(asked):
+        if named and not answers[i].name:
+            again = with_index(root, partial(answer, parts=parts, name=named.name))
+            answers[i] = again if named.is_exact else answers[i]._replace(uses=again.uses)
+
+    hits, more = _merge([answer.found for answer in answers], scope.limit)
     if not hits:
         notes.append("nothing found")
-    elif more and exact:
+    elif more and any(answer.is_exact for answer in answers):
         notes.append(f"these are only the first {len(hits)}")
-    return Result(hits, more, notes)
+    uses = _merge([answer.uses for answer in answers], _USES)
+    return Result(hits, more, notes, uses if uses.hits else None)
+
+
+def _merge(parts: Sequence[Found], limit: int) -> Found:
+    """The best hits in several codebases, of which one can be inside of another."""
+    ranked = sorted((hit for found in parts for hit in found.hits), key=lambda hit: -hit.score)
+    hits = list({(hit.file, *hit[2:4], hit.name): hit for hit in ranked}.values())
+    return Found(hits[:limit], len(hits) > limit or any(found.more for found in parts))
 
 
 def with_index[T](root: str, action: Callable[[Store], T], *, fresh: bool = False) -> T:

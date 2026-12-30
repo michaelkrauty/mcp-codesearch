@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os.path
+import re
 
 _EXTENSIONS = {
     "ada": "ada adb ads",
@@ -108,6 +109,14 @@ NAMES = frozenset(_EXTENSIONS) | frozenset(_FILENAMES.values())
 # Text about code, and data beside it. Both rank behind the code itself.
 PROSE = frozenset("html latex markdown rst".split())
 DATA = frozenset("css hcl ini json prisma scss toml xml yaml".split())
+
+# A declaration in JavaScript that is an import
+REQUIRE = re.compile(r"[^=]*=\s*(?:await\s+)?(?:require|import)\s*\(")
+# Where a call needs no parentheses
+BARE_CALLS = frozenset(
+    "bash clojure commonlisp elisp elixir fish fsharp groovy haskell nix ocaml perl powershell "
+    "racket ruby scala scheme tcl".split()
+)
 
 
 def language_of(path: str) -> str | None:

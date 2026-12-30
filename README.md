@@ -29,7 +29,7 @@ uv tool install git+https://github.com/michaelkrauty/mcp-codesearch
 
 ```bash
 codesearch retry with backoff                # by what it does; quotes are not needed
-codesearch WorkerPool.reset                  # by name: definitions come first
+codesearch WorkerPool.reset                  # by name: the definition, and where it is used
 codesearch 'fn:parse path:src -path:test'    # definitions with "parse" in the name, below src
 codesearch '"connection refused"'            # exact text; the outer quotes are for the shell
 codesearch error handling --since main       # only in files changed since a revision or date
@@ -38,13 +38,14 @@ codesearch similar -F snippet.py             # code like that in a file, or on s
 codesearch refs WorkerPool                   # lines with a name, and what they are part of
 ```
 
-The first hits are shown with their code, short functions as a whole, and further hits only with their place. Useful options are `-n` for the number of hits, `-l` for a language, `--files` for paths only, and `--json`. `codesearch --help` lists all of them.
+The first hits are shown with their code, short functions as a whole and long classes by their members, and further hits only with their place. Useful options are `-n` for the number of hits, `-l` for a language, `--files` for paths only, and `--json`. `codesearch --help` lists all of them.
 
 | Query | Finds |
 |---|---|
 | `retry with backoff` | Code about this. Names in the query count more. |
+| `WorkerPool`, `WorkerPool.reset` | The definitions with exactly this name, and the first ten places that use them: one line for each function, without comments, strings and imports, and tests last. A plain word such as `reset` can also be a description, so at most three definitions with this name come first, and then everything else. |
 | `"exact phrase"` | Exact text, in any case if the phrase has no capital letters. Beside other words, code with the phrase comes first. |
-| `fn:NAME`, `class:NAME` | Definitions whose name contains `NAME`. `class:` includes structs, interfaces, enums and the like. Together they find a method of a class. |
+| `fn:NAME`, `class:NAME` | Definitions whose name contains `NAME`, those with exactly this name first and with the places that use them. `class:` includes structs, interfaces, enums and the like. Together they find a method of a class. |
 | `path:PART`, `-path:PART` | Only, or not, where the path contains `PART`. With a slash, `PART` has to begin at the start of a name: `path:src/` |
 | `file:GLOB` | Only files with such a name: `file:*.py` |
 | `scope:test`, `scope:impl` | Only tests, or everything else |
@@ -53,7 +54,7 @@ Filters can be combined with each other and with everything else.
 
 A codebase is the Git repository around the current directory, or around the path given with `-p`. If that path is only a part of the repository, the search is limited to it. Outside of a repository, a codebase is the directory itself.
 
-Results go to stdout and notes to stderr. The exit status is 0 for success, also if nothing is found, 1 for a failure, 2 for wrong usage and 130 after an interrupt. With `--json`, stdout has one object. For a search, it is `{"results": [...], "truncated": false, "notes": []}`, and for an error of any command `{"error": {"code": "...", "message": "..."}}`. The codes are `invalid_input`, `conflict`, `git_error`, `index_error` and `internal_error`.
+Results go to stdout and notes to stderr. The exit status is 0 for success, also if nothing is found, 1 for a failure, 2 for wrong usage and 130 after an interrupt. With `--json`, stdout has one object. For a search, it is `{"results": [...], "truncated": false, "notes": []}`, with `uses` and `more_uses` in addition if a definition is used somewhere, and for an error of any command `{"error": {"code": "...", "message": "..."}}`. The codes are `invalid_input`, `conflict`, `git_error`, `index_error` and `internal_error`.
 
 `codesearch skill` prints a short guide for coding agents that use the command.
 
@@ -95,6 +96,8 @@ Each codebase has one SQLite file in `~/.cache/codesearch`. Every search updates
 Files are cut into pieces of about 20 lines along their syntax. For each piece, the index has the words, with identifiers also split into their parts, and one vector of 128 bytes: the mean of the vectors of its words, which come from a static embedding model. Thus nothing has to run a neural network, neither for the index nor for a query.
 
 A search takes the best pieces by keywords ([BM25](https://www.sqlite.org/fts5.html#the_bm25_function)), sorts them by meaning too, and combines both orders. Then definitions of what the query names move up, as do files whose path matches the query, while tests, examples and documentation move down.
+
+The uses of a name are read from the files: the index tells which of them have its words, and the syntax what is a comment, a string or an import. What `pool.reset()` calls cannot be known without the types of the language. For `WorkerPool.reset`, it counts as a use because `pool` is a part of the name of the class.
 
 The way to cut files and to rank hits follows [semble](https://github.com/MinishLab/semble), and the embedding model is [blink-code-16M](https://huggingface.co/minishlab/blink-code-16M), both by [Minish](https://minish.ai).
 
