@@ -6,6 +6,7 @@ import json
 import os
 import re
 from collections.abc import Callable, Sequence
+from itertools import chain
 from typing import Any
 
 from mcp_codesearch.ops import Result
@@ -54,6 +55,7 @@ def _plain(hits: Sequence[Hit]) -> list[dict[str, Any]]:
             "name": hit.name,
             "score": round(hit.score, 4),
             "content": hit.text,
+            **({"more_in_file": _plain(hit.more)} if hit.more else {}),
         }
         for hit in hits
     ]
@@ -67,10 +69,11 @@ def code(result: Result, paint: Paint = plain) -> str:
     """Show the code of the first hits, where the others are, and what uses a definition."""
     blocks = []
     left = _MOST_LINES
-    for hit in result.hits:
+    for hit in chain.from_iterable((hit, *hit.more) for hit in result.hits):
         block = [_heading(hit, paint)]
-        left = left - len(hit.lines) if len(hit.lines) <= left else 0
-        if left:
+        fits = len(hit.lines) <= left
+        left = left - len(hit.lines) if fits else 0
+        if fits:
             width = len(str(hit.last))
             block += [
                 f"{paint(str(number).rjust(width), NUMBER)}  {printable(line)}".rstrip()

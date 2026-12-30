@@ -29,6 +29,7 @@ logger = logging.getLogger(__name__)
 _SUFFIX = ".1.db"
 # Since SQLite 3.43, words can be deleted without a copy of the text that they are from.
 _CONTENT = "content='', contentless_delete=1," if sqlite3.sqlite_version_info >= (3, 43) else ""
+_WORDS = f"""USING fts5 (text, {_CONTENT} tokenize="porter unicode61 tokenchars '_'")"""
 _SCHEMA = f"""
 BEGIN;
 CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT);
@@ -47,9 +48,7 @@ CREATE TABLE symbols (
 );
 CREATE INDEX symbols_by_file ON symbols (file);
 CREATE INDEX symbols_by_name ON symbols (name COLLATE NOCASE);
-CREATE VIRTUAL TABLE words USING fts5 (
-    text, {_CONTENT} tokenize="porter unicode61 tokenchars '_'"
-);
+CREATE VIRTUAL TABLE words {_WORDS};
 COMMIT;
 """
 
@@ -249,6 +248,14 @@ class Store:
         condition = "path = ? OR substr(path, 1, ?) = ?"
         values = (path, len(path) + 1, f"{path}/")
         return bool(self.db.execute(f"SELECT 1 FROM files WHERE {condition}", values).fetchone())
+
+    def would_find(self, query: str, text: str) -> bool:
+        """Whether a query for words finds a text, which it need not have in this form."""
+        self.db.execute(f"CREATE VIRTUAL TABLE IF NOT EXISTS temp.sample {_WORDS}")
+        self.db.execute("DELETE FROM temp.sample")
+        self.db.execute("INSERT INTO temp.sample VALUES (?)", (text,))
+        found = self.db.execute("SELECT 1 FROM temp.sample WHERE sample MATCH ?", (query,))
+        return found.fetchone() is not None
 
 
 class Summary(NamedTuple):

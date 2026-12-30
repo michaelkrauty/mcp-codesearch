@@ -7,8 +7,9 @@ import re
 import sys
 from bisect import bisect_right
 from collections import defaultdict, deque
-from collections.abc import Collection, Iterable, Iterator
+from collections.abc import Collection, Iterable, Iterator, Sequence
 from itertools import chain
+from string import whitespace
 from typing import NamedTuple
 
 from mcp_codesearch.index import model
@@ -33,7 +34,7 @@ _LEAST = 200
 _CLOSE = 0.35
 # How long a definition can be, in lines, to be shown as a whole if a piece of it matches.
 _SHORT = 50
-# What is shown of a long definition, in lines, and of a long line, in characters.
+# How many lines a hit has at most, and how many characters a line.
 _MOST_LINES = 100
 _HEAD = 20  # of a class, before its members
 _MOST_CHARACTERS = 400
@@ -70,6 +71,7 @@ class Hit(NamedTuple):
     name: str | None
     score: float
     lines: list[tuple[int, str]]
+    more: tuple[Hit, ...] = ()  # what else fits the query in the same file
 
     @property
     def text(self) -> str:
@@ -84,6 +86,11 @@ class Hit(NamedTuple):
     @property
     def file(self) -> str:
         return f"{self.root}/{self.path}"
+
+    @property
+    def size(self) -> int:
+        """How many lines there are to show, with those of the other parts."""
+        return len(self.lines) + sum(part.size for part in self.more)
 
 
 class Found(NamedTuple):
@@ -134,8 +141,9 @@ class Name(NamedTuple):
 class Engine:
     """Searches in the files of a codebase that a query and the other filters admit.
 
-    Every search yields the best hits first. If the query is a ``name`` that is defined in
-    another codebase, this one only has uses of it.
+    Every search yields the best hits first, and the best one for a description
+    ``with_more`` from its file. If the query is a ``name`` that is defined in another
+    codebase, this one only has uses of it.
     """
 
     def __init__(
@@ -145,6 +153,7 @@ class Engine:
         *,
         limit: int = 10,
         per_file: bool = False,
+        with_more: bool = True,
         parts: Collection[str] = ("",),
         language: str | None = None,
         changed: Collection[str] | None = None,
@@ -154,11 +163,14 @@ class Engine:
         self._query = query
         self._most = max(_BY_WORDS * limit, _LEAST)
         self._per_file = per_file
+        self._with_more = with_more and not per_file
         self.is_cut_off = False  # whether there are more hits than those that are ranked
         self.is_exact = name is not None  # whether all hits are definitions of the name
         self.name = name
         self._defined: frozenset[_Symbol] = frozenset()
+        self._shown: defaultdict[int, list[tuple[int, int]]] = defaultdict(list)
         self._lines: dict[int, list[str]] = {}
+        self._outlines: dict[int, list[_Symbol]] = {}
         rows = store.db.execute("SELECT id, path, language FROM files")
         self._files = {file: (path, language) for file, path, language in rows}
         admits = path_filter(query, parts)
@@ -201,7 +213,6 @@ class Engine:
             return
         if self.name:
             return
-        shown: defaultdict[int, list[tuple[int, int]]] = defaultdict(list)
         if not query.phrases and not self._per_file:
             symbols = self._named_exactly(text)
             self.is_exact = is_name(text) and bool(symbols)
@@ -209,35 +220,114 @@ class Engine:
                 symbols = []
             self._define(text, symbols)
             for symbol in symbols:
-                shown[symbol.file].append((symbol.first, symbol.last))
+                self._shown[symbol.file].append((symbol.first, symbol.last))
                 place = symbol.file, symbol.first, symbol.last
                 yield self._hit(*place, symbol, self._importance(*place))
             if self.is_exact:
                 return
+        yield from self._described(text)
+
+    def _described(self, text: str) -> Iterator[Hit]:
+        """The pieces that a text describes, but none of the lines that are shown already."""
+        query = self._query
         if self._tests is not None:
             rows = self._store.db.execute("SELECT id, file, first, last FROM chunks")
             pieces = {piece for piece, *place in rows if self._is_test(*place) is self._tests}
             self._limit(pieces)
         exact = self._containing(query.phrases) if query.phrases else set()
-        found = self._ranked(text, exact, complete=True) if exact else iter(())
-        if query.text:
-            others = self._ranked(text, self._among)
-            found = chain(found, (item for item in others if item[0].id not in exact))
+        ranked = [*self._ranked(text, self._among)] if query.text else []
+        # What has the phrases comes first, also among the hits in other codebases.
+        with_phrases = self._ranked(text, exact, complete=True) if exact else ()
+        found = chain(((piece, score + 1) for piece, score in with_phrases), ranked)
         wanted = {*query_words(text)}
-        focus = _pattern(query.phrases[0]) if query.phrases else None
+        any_word = _any_of(wanted)
+        patterns = [_pattern(phrase) for phrase in query.phrases]
+
+        def fits(file: int, first: int, last: int, score: float) -> bool:
+            """Whether lines have what their score says: the phrases, or a word of the text."""
+            source = self._source(file, first, last)
+            if score < 1:
+                return self._store.would_find(any_word, keywords(words(source)))
+            return all(pattern.search(source) for pattern in patterns)
+
+        def show(piece: Candidate, score: float, most: int = 0) -> Hit | None:
+            """Show new lines of a piece, or all of the short definition that they are in.
+
+            Beside another hit in the file, there can only be ``most`` lines.
+            """
+            for first, last in self._new(piece.file, piece.first, piece.last):
+                if most and last - first >= most:
+                    continue
+                # The rest of a piece can have nothing to do with the query, and a piece can
+                # have its rank from the name of the file, which is no reason to show more.
+                is_whole = (first, last) == (piece.first, piece.last)
+                if (most or not is_whole) and not fits(piece.file, first, last, score):
+                    continue
+                part = self._main_symbol(piece._replace(first=first, last=last), wanted)
+                place = first, last
+                if part:  # Most of a function is hard to understand without the rest.
+                    start, end = min(first, part.first), max(last, part.last)
+                    if end - start < min(most or _SHORT, _SHORT):
+                        tests = [] if piece.is_test else self._test_modules[piece.file]
+                        beside = [test for test in tests if test[1] < first or last < test[0]]
+                        around = self._new(piece.file, start, end, beside)
+                        place = next(lines for lines in around if lines[0] <= first <= lines[1])
+                self._shown[piece.file].append(place)
+                return self._hit(piece.file, *place, part, score, patterns)
+            return None
+
+        with_more = self._with_more
         for piece, score in found:
-            part = self._main_symbol(piece, wanted)
-            start, end = first, last = piece.first, piece.last
-            if part:  # Most of a function is hard to understand without the rest.
-                first, last = part.first, part.last
-                if max(end, last) - min(start, first) < _SHORT:
-                    start, end = min(start, first), max(end, last)
-            if any(before <= first and last <= after for before, after in shown[piece.file]):
-                continue
-            shown[piece.file].append((start, end))
-            # What has the phrases comes first, also among the hits in other codebases.
-            total = score + (piece.id in exact)
-            yield self._hit(piece.file, start, end, part, total, focus)
+            while hit := show(piece, score):
+                parts = [hit]
+                for other, its_score in ranked if with_more else ():
+                    if (other.file, other.is_test) != (piece.file, piece.is_test):
+                        continue
+                    # Blank lines before and after a part can join it with the others.
+                    while (most := _MOST_LINES - hit.size - 2) > 0 and (
+                        part := show(other, its_score, most)
+                    ):
+                        parts.append(part)
+                        hit = self._joined(piece.file, parts)
+                with_more = False
+                yield hit
+
+    def _new(
+        self, file: int, start: int, end: int, without: Iterable[tuple[int, int]] = ()
+    ) -> Iterator[tuple[int, int]]:
+        """Where some lines are not shown yet, ``without`` others and blank ones at the ends."""
+        lines = self._text_lines(file)
+        places = chain(self._shown[file], without)
+        inside = (place for place in places if place[0] <= end and start <= place[1])
+        for first, last in [*sorted(inside), (end + 1, end + 1)]:
+            some = enumerate(lines[start - 1 : first - 1], start)
+            # The index has the same notion of what is blank.
+            new = [number for number, line in some if line.strip(whitespace)]
+            if new:
+                yield new[0], new[-1]
+            start = max(start, last + 1)
+
+    def _joined(self, file: int, parts: list[Hit]) -> Hit:
+        """The first part of a file with the others in order, joined if they are neighbors."""
+        joined: list[Hit] = []
+        main = 0
+        for part in sorted(parts, key=lambda part: part.first):
+            last = joined[-1] if joined else None
+            if (
+                last
+                and last.name == part.name
+                and part.first <= last.last + 2
+                and not self._source(file, last.last + 1, part.first - 1).strip()
+            ):
+                between = [(number, "") for number in range(last.last + 1, part.first)]
+                lines = [*last.lines, *between, *part.lines]
+                joined[-1] = last._replace(last=part.last, lines=lines)
+            else:
+                joined.append(part)
+            if part is parts[0]:
+                main = len(joined) - 1
+        hit = joined.pop(main)
+        return hit._replace(score=parts[0].score, more=(*joined,))
 
     def _definitions(self, text: str) -> Iterator[Hit]:
         """The definitions with the wanted name, the closest to it or to a text first."""
@@ -265,7 +355,7 @@ class Engine:
             exact = [symbol for score, symbol in scored if score == best]
             self._define(".".join(filter(None, [self._query.type, name])), exact)
         for score, symbol in sorted(scored, key=lambda item: item[0], reverse=True):
-            yield self._hit(symbol.file, symbol.first, symbol.last, symbol, score)
+            yield self._hit(symbol.file, symbol.first, symbol.last, symbol, score, patterns)
 
     def _named(self) -> Iterator[tuple[_Symbol, float]]:
         """The definitions whose names contain the wanted one, and how close they are.
@@ -427,8 +517,7 @@ class Engine:
                 f"SELECT piece, min(score) FROM (SELECT rowid AS piece, rank AS score {found}) "
                 "JOIN chunks ON id = piece GROUP BY file ORDER BY min(score) LIMIT ?"
             )
-        match = " OR ".join(f'"{word}"' for word in wanted)
-        rows = self._store.db.execute(statement, (match, *pieces, self._most))
+        rows = self._store.db.execute(statement, (_any_of(wanted), *pieces, self._most))
         return [row[0] for row in rows]
 
     def _vectors(self, among: Collection[int] | None) -> list[tuple[int, bytes]]:
@@ -486,13 +575,13 @@ class Engine:
                 if symbol.name == name and (line := self._line_of(symbol)):
                     definitions[file].add(line)
                     if not owner or _is_in(symbol.parent, owner):
-                        yield self._hit(file, line, line, symbol, 1.0, pattern)
+                        yield self._hit(file, line, line, symbol, 1.0, [pattern])
         for file in files:
             numbers = _matching(self._text_lines(file), pattern)
             for number, around in self._around(file, numbers):
                 if number not in definitions[file]:
                     innermost = around[-1] if around else None
-                    yield self._hit(file, number, number, innermost, 1.0, pattern)
+                    yield self._hit(file, number, number, innermost, 1.0, [pattern])
 
     def uses(self) -> Iterator[Hit]:
         """Find where the code uses what the query names, if that is defined.
@@ -515,7 +604,7 @@ class Engine:
                     continue
                 score = 0.3 if in_test else 1.0 if self._defined.isdisjoint(around) else 0.9
                 symbol = around[-1] if around else None
-                hit = self._hit(file, number, number, symbol, score, pattern)
+                hit = self._hit(file, number, number, symbol, score, [pattern])
                 if score < 1 and not only_tests:
                     later.append(hit)
                 else:
@@ -641,16 +730,18 @@ class Engine:
 
     def _symbols(self, file: int) -> list[_Symbol]:
         """The definitions in a file in order, those around others before them."""
-        rows = self._store.db.execute(
-            "SELECT * FROM symbols WHERE file = ? ORDER BY first, last DESC", (file,)
-        )
-        return [_Symbol(*row) for row in rows]
+        if file not in self._outlines:
+            rows = self._store.db.execute(
+                "SELECT * FROM symbols WHERE file = ? ORDER BY first, last DESC", (file,)
+            )
+            self._outlines[file] = [_Symbol(*row) for row in rows]
+        return self._outlines[file]
 
     def _main_symbol(self, piece: Candidate, wanted: set[str]) -> _Symbol | None:
         """What a piece is a part of, or of what begins in it, what matches the query best."""
         symbols = self._symbols(piece.file)
         around = [s for s in symbols if s.first < piece.first <= s.last]
-        begun = [s for s in symbols if s.chunk == piece.id]
+        begun = [s for s in symbols if s.chunk == piece.id and piece.first <= s.first <= piece.last]
         if not begun:
             return around[-1] if around else None
 
@@ -678,12 +769,13 @@ class Engine:
         end: int,
         symbol: _Symbol | None,
         score: float,
-        focus: re.Pattern[str] | None = None,
+        focus: Sequence[re.Pattern[str]] = (),
     ) -> Hit:
-        """Show some lines. ``focus`` is what has to be seen of a long one."""
+        """Show some lines. ``focus`` is what has to be seen of many, and of a long one."""
         path, language = self._files[file]
-        numbers = list(range(start, end + 1))
-        if len(numbers) > _MOST_LINES:
+        text = self._text_lines(file)
+        numbers = every = [*range(start, min(end, len(text)) + 1)]
+        if len(every) > _MOST_LINES:
             members = [
                 member
                 for member in self._symbols(file)
@@ -697,7 +789,14 @@ class Engine:
                 named = (self._line_of(member) or member.own for member in members)
                 numbers = sorted({*range(max(start, symbol.own - _HEAD), head), *named})
             numbers = numbers[:_MOST_LINES]
-        text = self._text_lines(file)
+            source = self._source(file, start, end)
+            matches = [match.span() for pattern in focus if (match := pattern.search(source))]
+            found = {start + source.count("\n", 0, place) for place in chain(*matches)}
+            if not found <= {*numbers}:
+                beside = _HEAD // len(found)
+                around = {n for n in every if any(abs(n - line) <= beside for line in found)}
+                numbers = sorted({*numbers[: max(_MOST_LINES - len(around), 0)], *around})
+                numbers = numbers[:_MOST_LINES]  # if there are that many phrases
         lines = [(n, _clip(text[n - 1], focus)) for n in numbers if n <= len(text)]
         kind, name = (symbol.kind, symbol.title) if symbol else (None, None)
         return Hit(self._store.root, path, start, end, language, kind, name, score, lines)
@@ -750,16 +849,21 @@ def _matching(lines: list[str], pattern: re.Pattern[str]) -> Iterator[int]:
     return (number for number, line in enumerate(lines, 1) if pattern.search(line))
 
 
+def _any_of(words: Iterable[str]) -> str:
+    """What finds in the index whatever has one of the words."""
+    return " OR ".join(f'"{word}"' for word in words)
+
+
 def _pattern(phrase: str) -> re.Pattern[str]:
     """What finds a phrase, in any case if it has no capital letters."""
     return re.compile(re.escape(phrase), re.IGNORECASE if phrase == phrase.lower() else 0)
 
 
-def _clip(line: str, focus: re.Pattern[str] | None) -> str:
+def _clip(line: str, focus: Iterable[re.Pattern[str]]) -> str:
     line = line.rstrip()
     if len(line) <= _MOST_CHARACTERS:
         return line
-    match = focus.search(line) if focus else None
+    match = next(filter(None, (pattern.search(line) for pattern in focus)), None)
     start = max(0, match.start() - _MOST_CHARACTERS // 2) if match else 0
     return f"{'...' if start else ''}{line[start : start + _MOST_CHARACTERS]}..."
 

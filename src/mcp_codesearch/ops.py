@@ -133,6 +133,11 @@ def _ask(
     """
     language = _known_language(scope.language) if scope.language else None
     notes: list[str] = []
+    places: dict[str, list[str]] = {}
+    for path in paths or [None]:
+        root, part = locate(path)
+        places.setdefault(root, []).append(part)
+    asked = [*places.items()]
 
     def answer(store: Store, parts: list[str], name: Name | None = None) -> _Answer:
         changed = changed_files(store.root, scope.since) if scope.since else None
@@ -153,11 +158,14 @@ def _ask(
         store: Store, parts: list[str], changed: set[str] | None, name: Name | None
     ) -> _Answer:
         known = [part for part in parts if not part or store.has(part)]
+        left_out = [part for part in parts if part not in known]
         engine = Engine(
             store,
             scope.query,
             limit=scope.limit,
             per_file=scope.per_file,
+            # It is not known yet which hit is the best in several codebases.
+            with_more=len(paths) < 2 or (len(asked) == 1 and not left_out),
             parts=known,
             language=language,
             changed=changed,
@@ -169,14 +177,9 @@ def _ask(
             first(engine.uses(), _USES),
             exact or engine.is_exact,
             engine.name,
-            [part for part in parts if part not in known],
+            left_out,
         )
 
-    places: dict[str, list[str]] = {}
-    for path in paths or [None]:
-        root, part = locate(path)
-        places.setdefault(root, []).append(part)
-    asked = [*places.items()]
     answers: list[_Answer] = []
     for root, parts in asked:
         answers.append(with_index(root, partial(answer, parts=parts)))

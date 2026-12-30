@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import time
+
 import pytest
 
 from mcp_codesearch import ops
@@ -805,6 +807,139 @@ def test_a_short_function_is_shown_as_a_whole(code):
     code.write("a.py", f"import x\n\n\n# Explains it.\ndef prepare(value):\n{steps}\n\nx.run()\n")
     found = ops.search("argument_30 argument_5")
     assert [(hit.first, hit.last, hit.name) for hit in found.hits] == [(4, 45, "prepare")]
+
+
+NOISE = "".join(
+    f"def area_{i}(a, b):\n" + "    a = measure(a, b, unit='meter', digits=3)\n" * 8 + "\n\n"
+    for i in range(5)
+)
+
+
+def test_the_best_hit_brings_all_that_fits_in_its_file(code):
+    steps = "".join(f"    total += upload(part, {i})  # retry the upload\n" for i in range(60))
+    code.write(
+        "src/upload.py",
+        "def failed(upload):\n    return upload.retry\n\n\n"
+        + NOISE
+        + f"def retry_upload(part):\n{steps}\n\n"
+        + NOISE
+        + "def give_up(upload):\n    raise UploadError\n",
+    )
+    code.write("tests/test_upload.py", "def test_retry_upload(): retry_upload(1)\n")
+    code.write("src/other.py", "def upload(): pass\n\n\n" + NOISE + "def retry(): upload()\n")
+    first, second, *_ = ops.search("retry upload of a part").hits
+    assert (first.path, first.name) == ("src/upload.py", "retry_upload")
+    assert first.last - first.first > 25  # neighboring pieces of a long function in one
+    assert [part.name for part in first.more] == ["failed", "give_up"]
+    assert sum(len(part.lines) for part in (first, *first.more)) <= 100
+    assert second.path == "src/other.py" and not second.more
+    assert not ops.search("retry upload", per_file=True).hits[0].more
+    assert not ops.search('"upload"').hits[0].more  # Every place counts there.
+
+
+def retrying(name: str, count: int) -> str:
+    return f"def {name}(part):\n" + "    total += upload(part, 13)  # retry the upload\n" * count
+
+
+def shown(query: str, **options: object) -> list[tuple[int, int, str | None]]:
+    """The first and the last line of all places in the output, and their names."""
+    hits = ops.search(query, **options).hits  # type: ignore[arg-type]
+    return [(part.first, part.last, part.name) for hit in hits for part in (hit, *hit.more)]
+
+
+def test_every_line_is_shown_only_once(code):
+    code.write("a.py", "".join(retrying(f"retry_upload_{i}", 27) for i in range(4)))
+    numbers = [n for start, end, _ in shown("retry upload") for n in range(start, end + 1)]
+    assert sorted(numbers) == [*range(1, 113)]
+    code.write("a.py", "def begin(): retry\ndef retry(): pass\ndef end(): retry\n")
+    assert shown("retry") == [(2, 2, "retry"), (1, 1, "begin"), (3, 3, "end")]
+    code.write("a.py", "def begin(): pass\ndef retry(): pass\ndef end(): pass\n")
+    assert shown("retry") == [(2, 2, "retry")]
+
+
+def test_blank_lines_count_too(code):
+    line = "    total += upload(part, 13)  # retry the upload\n"
+    code.write("a.py", "def retry_upload(part):\n" + (line * 17 + "\n") * 5 + line * 14)
+    (hit, *_) = ops.search("retry upload").hits
+    assert (hit.first, hit.last, len(hit.lines), hit.more) == (1, 90, 90, ())
+    assert hit.text.count("\n\n") == 4
+
+
+def test_hits_in_several_codebases_bring_no_more(repo, tmp_path):
+    source = "".join(retrying(f"retry_upload_{i}", 8) for i in range(10))
+    for path in ("a.py", "src/a.py", "lib/a.py", "../other/a.py"):
+        repo.write(path, source)
+    repo.write(".gitignore", "lib/\n")
+    for paths in ([], ["lib"], ["../other"], ["a.py", "src"]):
+        assert ops.search("retry upload", paths).hits[0].more
+    for paths in ([".", "../other"], ["../other", "."], ["src", "lib"], ["lib", "../other"]):
+        assert not any(hit.more for hit in ops.search("retry upload", paths).hits)
+
+
+def test_the_best_hit_stays_the_first(code):
+    code.write("a.py", retrying("retry_upload", 21) + retrying("retry_second", 21))
+    (hit,) = ops.search('retry "retry_second"', limit=1).hits
+    assert hit.name == "retry_second" and hit.score > 1
+    assert [part.name for part in hit.more] == ["retry_upload"]
+
+
+def test_the_rest_of_a_piece_is_not_lost(code):
+    after = '\n\ndef after():\n    print("{}")\n'
+    for text in ("retry the other request", "retrying"):
+        code.write("a.py", retrying("retry", 21) + after.format(text))
+        for query in ("retry", "how it retries", '"retry"', '"retry" upload'):
+            assert shown(query) == [(1, 22, "retry"), (25, 26, "after")]
+    code.write("a.py", retrying("retry", 21) + after.format("something else"))
+    assert shown("retry") == [(1, 22, "retry")]
+
+
+def test_the_rest_of_a_piece_comes_later_without_the_phrase(code, tmp_path):
+    code.write("a.py", retrying("retry", 21) + "\n\ndef after(upload): pass\n")
+    code.write(f"{tmp_path}/other/b.py", 'print("retry")\n')
+    *places, last = shown('"retry" upload', paths=[".", f"{tmp_path}/other"])
+    assert sorted(places) == [(1, 1, None), (1, 22, "retry")] and last == (25, 25, "after")
+
+
+def test_many_matches_in_one_file_take_no_longer(code):
+    code.write("a.py", "".join(retrying(f"retry_upload_{i}", 8) for i in range(1000)))
+    code.find("retry")
+    start = time.process_time()
+    assert len(ops.search('"retry" upload', limit=1).hits[0].more) == 9
+    assert time.process_time() - start < 1
+
+
+def test_tests_are_not_shown_with_the_code_beside_them(code):
+    code.write("src/port.rs", RUST + "// More about ports\n" * 100)
+    (hit, *_) = ops.search("allocate a free port in the range").hits
+    assert hit.name == "allocate" and "tests" not in "".join(part.text for part in hit.more)
+    lines = "        measure(a, b, unit, digits);\n" * 25
+    tests = "    #[cfg(test)]\n    mod tests { fn check() { upload(); } }\n"
+    code.write("src/port.rs", f"mod upload {{\n    fn run() {{\n{lines}    }}\n{tests}}}\n")
+    for query in ("measure upload", "measure upload scope:impl"):
+        assert shown(query)[0] == (1, 28, "upload")
+    code.write("src/port.rs", "mod tests {}\nfn run() {}\n")  # too short for two pieces
+    assert shown('"run"') == [(1, 2, "run")]
+
+
+def test_phrases_are_seen_in_a_long_hit(code):
+    steps = "    a=1\n" * 150
+    code.write("a.py", f"def run():\n{steps}    needle()\n{steps}")
+    ends = "    def stop(self):\n        return needle\n"
+    code.write("b.py", f"class Run:\n    def start(self):\n{steps}    needle()\n{ends}{steps}")
+    for query in (
+        '"needle"',
+        'fn:run "a=1" "needle"',
+        'fn:run "a=1\n    needle"',
+        'class:run "needle"',
+    ):
+        for hit in ops.search(query).hits:
+            assert "\n    needle()" in hit.text and len(hit.lines) <= 100
+    assert "def stop" in hit.text
+    (hit,) = ops.search('class:run "stop(self):\n        return needle"').hits
+    assert "def stop(self):\n        return needle\n" in hit.text
+    many = " ".join(f'"step_{i}()"' for i in range(150))
+    code.write("c.py", "def walk():\n" + "".join(f"    step_{i}()\n" for i in range(150)))
+    assert len(ops.search(f"fn:walk {many}").hits[0].lines) == 100
 
 
 def test_what_a_piece_is_part_of(code):

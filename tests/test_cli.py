@@ -66,6 +66,9 @@ def test_later_hits_are_only_listed(run, code):
     lines = out.splitlines()
     assert lines[0] == "f0.py:1-91  function long_0"
     assert lines[92:] == ["", "f1.py:1-91  function long_1", "f2.py:1-91  function long_2"]
+    for i in (1, 2):
+        code.write(f"f{i}.py", f"def long_{i}(value):\n" + "    pass\n" * 58)
+    assert run("fn:long")[1].count("  pass\n") == 58  # The first 150 lines fit.
 
 
 def test_lines_with_a_name(run):
@@ -125,6 +128,17 @@ def test_json(run, code):
     status, out, err = run('"nowhere"', "--json", "-q")
     assert json.loads(out) == {"results": [], "truncated": False, "notes": ["nothing found"]}
     assert (status, err) == (0, "")
+
+
+def test_several_places_in_one_file(run, code):
+    other = "".join(f"def f{i}(a):\n" + "    a = measure(a, 'meter')\n" * 12 for i in range(5))
+    code.write("mail.py", f"def send(mail): pass\n{other}def send_again(mail): send(mail)\n")
+    out = run("send mail again")[1]
+    assert out.startswith("mail.py:54-67  function send_again\n54  def f4(a):\n")
+    assert "\n67  def send_again(mail): send(mail)\n\nmail.py:1-27  function send\n" in out
+    (first, *_) = json.loads(run("send mail again", "--json")[1])["results"]
+    (more,) = first["more_in_file"]
+    assert (first["name"], more["name"]) == ("send_again", "send") and "more_in_file" not in more
 
 
 def test_paths_outside_of_the_current_directory(run, code, tmp_path, monkeypatch):

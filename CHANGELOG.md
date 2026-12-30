@@ -1,5 +1,18 @@
 # Changelog
 
+## [4.2.0] - 2026-12-30
+
+### Changed
+
+- The answer to a question is in the output more often, so that no file has to be opened. The best hit for a description now brings what else fits it in the same file, up to 100 lines together. With 106 questions about 12 projects, the lines with the answer were shown in 73 cases instead of 51, and the output was no longer than before. With `--json`, these places are in `more_in_file` of this result. In a search in several codebases at once, nothing changes.
+
+### Fixed
+
+- Matches directly after a function that was already shown could be missing from the results.
+- A hit that filled the output to the last line was not shown.
+- A long function or class that was found by an exact phrase was shown without the line that has it.
+- A short Rust module could be shown together with the tests in it, even with `scope:impl`.
+
 ## [4.1.0] - 2026-12-30
 
 ### Added
