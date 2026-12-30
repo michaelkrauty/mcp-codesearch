@@ -125,8 +125,13 @@ def _git_files(directory: str) -> list[str] | None:
     names = _git(directory, "--cached", "--others", "--deduplicate", "--exclude-standard")
     if names is None:
         return None
-    places = {"", *(f"{name.rpartition('/')[0]}/" for name in names)}
-    if any(os.path.exists(f"{directory}/{place}{IGNORE_FILE}") for place in places):
+    places = {""}
+    for name in names:
+        place = name.rpartition("/")[0]
+        while place not in places:
+            places.add(place)
+            place = place.rpartition("/")[0]
+    if any(os.path.exists(f"{directory}/{place}/{IGNORE_FILE}") for place in places):
         # Git takes only one name for ignore files at a time. It never ignores what it
         # tracks, but this file is made to leave that out too.
         own = f"--exclude-per-directory={IGNORE_FILE}"
@@ -137,12 +142,13 @@ def _git_files(directory: str) -> list[str] | None:
 
 def git_common_dir(root: str) -> str | None:
     """What all work trees of a repository share, or None if this is the root of none."""
-    dot_git = Path(root, ".git")
-    if dot_git.is_dir():
-        return str(dot_git.resolve())
+    directory = Path(root, ".git")
     try:
-        private = Path(root, dot_git.read_text().partition("gitdir:")[2].strip())
-        return str((private / (private / "commondir").read_text().strip()).resolve())
+        if not directory.is_dir():  # in a linked work tree or a submodule
+            directory = Path(root, directory.read_text().partition("gitdir:")[2].strip())
+        if (common := directory / "commondir").exists():  # not in a submodule
+            directory /= common.read_text().strip()
+        return str(directory.resolve())
     except OSError:
         return None
 

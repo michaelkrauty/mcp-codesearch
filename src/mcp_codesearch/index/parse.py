@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import logging
 import re
-from collections.abc import Container
+from collections.abc import Collection, Container
 from functools import cache
 from itertools import pairwise
 from typing import NamedTuple
@@ -55,7 +55,10 @@ def parse(source: bytes, language: str, grammar: str) -> tuple[list[Span], list[
     query = _query(grammar)
     symbols = _definitions(root, query) if query else _outline(source)
     starts = {symbol.start for symbol in symbols}
-    return _complete(source, _merge(_pieces(root), starts)), symbols
+    # Tests that are in the same file, as is usual in Rust, should be found apart from it.
+    tests = [s for s in symbols if s.kind == "module" and s.name.lower() in ("test", "tests")]
+    borders = {border for symbol in tests for border in (symbol.start, symbol.end)}
+    return _complete(source, _merge(_pieces(root, borders), starts, borders)), symbols
 
 
 @cache
@@ -79,8 +82,11 @@ def _parser(grammar: str) -> Parser | None:
 # --------------------------------------------------------------------------- #
 
 
-def _pieces(node: Node, depth: int = 0) -> list[Span]:
-    """Group neighboring nodes up to the length, and open those that are longer."""
+def _pieces(node: Node, borders: Collection[int], depth: int = 0) -> list[Span]:
+    """Group neighboring nodes up to the length, and open those that are longer.
+
+    No group is on both sides of one of the ``borders``.
+    """
     children = node.children
     if not children or node.end_byte - node.start_byte < _TINY or depth > _DEPTH:
         return [(node.start_byte, node.end_byte)]
@@ -88,11 +94,14 @@ def _pieces(node: Node, depth: int = 0) -> list[Span]:
     start = end = total = 0
     for child in children:
         length = child.end_byte - child.start_byte
-        if total and total + length > _LENGTH:
+        if total and (
+            total + length > _LENGTH
+            or any(start < border <= child.start_byte for border in borders)
+        ):
             spans.append((start, end))
             total = 0
         if length > _LENGTH:
-            spans += _pieces(child, depth + 1)
+            spans += _pieces(child, borders, depth + 1)
             continue
         if not total:
             start = child.start_byte
@@ -102,18 +111,19 @@ def _pieces(node: Node, depth: int = 0) -> list[Span]:
     return spans
 
 
-def _merge(spans: list[Span], starts: Container[int]) -> list[Span]:
+def _merge(spans: list[Span], starts: Container[int], borders: Collection[int] = ()) -> list[Span]:
     """Join neighbors that fit together, such as small functions.
 
     ``starts`` are the places where a definition begins. The end of another one before it
     is only joined if it is short, so that most definitions can be read from their start.
+    Nothing is joined across ``borders``.
     """
     merged: list[Span] = []
     total = 0
     for start, end in spans:
         length = end - start
         fits = total + length <= _LENGTH and (total < _LENGTH / 3 or start not in starts)
-        if merged and fits:
+        if merged and fits and not any(merged[-1][0] < border <= start for border in borders):
             merged[-1] = (merged[-1][0], end)
             total += length
         else:

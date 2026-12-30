@@ -300,6 +300,9 @@ def test_tests_beside_the_code(code):
     }.items():
         assert [hit.name for hit in ops.search(query).hits] == names
     assert ops.search("allocate a free port").hits[0].name == "allocate"
+    code.write("src/port.rs", RUST)
+    for scope, first in {"impl": 1, "test": 6}.items():
+        assert code.find(f"free port scope:{scope}") == [f"src/port.rs:{first}"]
 
 
 def test_scope_and_language(project):

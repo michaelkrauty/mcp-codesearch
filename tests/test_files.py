@@ -73,9 +73,9 @@ def test_own_ignore_file_leaves_out_tracked_files(repo):
 
 def test_own_ignore_file_that_git_ignores(repo):
     repo.write(".gitignore", ".codesearchignore\n")
-    repo.commit("a/b.py", "a/c.py")
-    repo.write("a/.codesearchignore", "b.py\n")
-    assert names(repo) == ["a/c.py"]
+    repo.commit("a/b/c/d.py", "a/b/c/e.py")
+    repo.write("a/.codesearchignore", "d.py\n")
+    assert names(repo) == ["a/b/c/e.py"]
 
 
 def test_deep_directories(repo, monkeypatch):
@@ -103,6 +103,14 @@ def test_repositories_inside(repo, tmp_path):
     repo.git("submodule", "--quiet", "add", str(tmp_path / "other"), "libs/other.js")
     repo.git("worktree", "add", "-q", "tree")  # it would show everything twice
     assert names(repo) == ["a.py", "inner/b.py", "libs/other.js/a.py"]
+
+    outer = tmp_path / "outer"  # a submodule with submodules
+    repo.git("add", ".gitmodules", "libs")
+    repo.git("commit", "-qm", "add it")
+    repo.git("init", "-q", str(outer))
+    repo.git("-C", str(outer), "submodule", "--quiet", "add", str(repo.root), "sub")
+    repo.git("-C", str(outer), "submodule", "--quiet", "update", "--init", "--recursive")
+    assert "libs/other.js/a.py" in list_files(str(outer / "sub"))
 
 
 @pytest.mark.skipif(sys.platform == "darwin", reason="file names are always UTF-8")
