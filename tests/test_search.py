@@ -807,6 +807,41 @@ def test_a_short_function_is_shown_as_a_whole(code):
     assert [(hit.first, hit.last, hit.name) for hit in found.hits] == [(4, 45, "prepare")]
 
 
+NOISE = "".join(
+    f"def area_{i}(a, b):\n" + "    a = measure(a, b, unit='meter', digits=3)\n" * 8 + "\n\n"
+    for i in range(5)
+)
+
+
+def test_the_best_files_are_shown_with_all_that_fits(code):
+    steps = "".join(f"    total += upload(part, {i})  # retry the upload\n" for i in range(60))
+    code.write(
+        "src/upload.py",
+        "def failed(upload):\n    return upload.retry\n\n\n"
+        + NOISE
+        + f"def retry_upload(part):\n{steps}\n\n"
+        + NOISE
+        + "def give_up(upload):\n    raise UploadError\n",
+    )
+    code.write("tests/test_upload.py", "def test_retry_upload(): retry_upload(1)\n")
+    code.write("src/other.py", "def upload(): pass\n\n\n" + NOISE + "def retry(): upload()\n")
+    first, second, *_ = ops.search("retry upload of a part").hits
+    assert (first.path, first.name) == ("src/upload.py", "retry_upload")
+    assert first.last - first.first > 25  # neighboring pieces of a long function in one
+    assert [part.name for part in first.more] == ["failed", "give_up"]
+    assert sum(len(part.lines) for part in (first, *first.more)) <= 100
+    assert second.path == "src/other.py"
+    assert {part.name for part in (second, *second.more)} == {"upload", "retry"}
+    assert all(not hit.more for hit in ops.search("retry upload", per_file=True).hits)
+    assert not ops.search('"upload"').hits[0].more  # Every place counts there.
+
+
+def test_tests_are_not_shown_with_the_code_beside_them(code):
+    code.write("src/port.rs", RUST + "// More about ports\n" * 100)
+    (hit, *_) = ops.search("allocate a free port in the range").hits
+    assert hit.name == "allocate" and "tests" not in "".join(part.text for part in hit.more)
+
+
 def test_what_a_piece_is_part_of(code):
     code.write("a.py", "class Engine:\n    def run(self):\n" + "        self.turn(wheel)\n" * 200)
     code.write("a.py", (code.root / "a.py").read_text() + "        self.stop(brake)\n")

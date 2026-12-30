@@ -38,7 +38,7 @@ codesearch similar -F snippet.py             # code like that in a file, or on s
 codesearch refs WorkerPool                   # lines with a name, and what they are part of
 ```
 
-The first hits are shown with their code, short functions as a whole and long classes by their members, and further hits only with their place. Useful options are `-n` for the number of hits, `-l` for a language, `--files` for paths only, and `--json`. `codesearch --help` lists all of them.
+The first hits are shown with their code, short functions as a whole and long classes by their members, and further hits only with their place. Of the files with the best two hits, everything that fits the query is shown, up to 100 and 40 lines. Useful options are `-n` for the number of hits, `-l` for a language, `--files` for paths only, and `--json`. `codesearch --help` lists all of them.
 
 | Query | Finds |
 |---|---|
@@ -54,7 +54,7 @@ Filters can be combined with each other and with everything else.
 
 A codebase is the Git repository around the current directory, or around the path given with `-p`. If that path is only a part of the repository, the search is limited to it. Outside of a repository, a codebase is the directory itself.
 
-Results go to stdout and notes to stderr. The exit status is 0 for success, also if nothing is found, 1 for a failure, 2 for wrong usage and 130 after an interrupt. With `--json`, stdout has one object. For a search, it is `{"results": [...], "truncated": false, "notes": []}`, with `uses` and `more_uses` in addition if a definition is used somewhere, and for an error of any command `{"error": {"code": "...", "message": "..."}}`. The codes are `invalid_input`, `conflict`, `git_error`, `index_error` and `internal_error`.
+Results go to stdout and notes to stderr. The exit status is 0 for success, also if nothing is found, 1 for a failure, 2 for wrong usage and 130 after an interrupt. With `--json`, stdout has one object. For a search, it is `{"results": [...], "truncated": false, "notes": []}`, with `uses` and `more_uses` in addition if a definition is used somewhere, and with `more_in_file` in a result if more of its file fits the query. For an error of any command `{"error": {"code": "...", "message": "..."}}`. The codes are `invalid_input`, `conflict`, `git_error`, `index_error` and `internal_error`.
 
 `codesearch skill` prints a short guide for coding agents that use the command.
 

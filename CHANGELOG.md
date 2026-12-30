@@ -1,5 +1,11 @@
 # Changelog
 
+## [4.2.0] - 2026-12-30
+
+### Changed
+
+- The answer to a question is in the output more often, so that no file has to be opened. Of the files with the best two hits, all that fits the query is now shown, up to 100 and 40 lines, instead of only the best piece, and the output has up to 200 lines of code instead of 150. With 106 questions about 12 projects, the lines with the answer were shown in 72 cases instead of 51. With `--json`, these places are in `more_in_file` of a result.
+
 ## [4.1.0] - 2026-12-30
 
 ### Added

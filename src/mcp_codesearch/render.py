@@ -6,13 +6,14 @@ import json
 import os
 import re
 from collections.abc import Callable, Sequence
+from itertools import chain
 from typing import Any
 
 from mcp_codesearch.ops import Result
 from mcp_codesearch.search.engine import Hit
 
 # How many lines of code to show. Further hits are only listed.
-_MOST_LINES = 150
+_MOST_LINES = 200
 
 # Control characters except tab and newline, and those that change the direction of text.
 _CONTROLS = re.compile(r"[\x00-\x08\x0b-\x1f\x7f-\x9f\u202a-\u202e\u2066-\u2069]")
@@ -54,6 +55,7 @@ def _plain(hits: Sequence[Hit]) -> list[dict[str, Any]]:
             "name": hit.name,
             "score": round(hit.score, 4),
             "content": hit.text,
+            **({"more_in_file": _plain(hit.more)} if hit.more else {}),
         }
         for hit in hits
     ]
@@ -67,7 +69,7 @@ def code(result: Result, paint: Paint = plain) -> str:
     """Show the code of the first hits, where the others are, and what uses a definition."""
     blocks = []
     left = _MOST_LINES
-    for hit in result.hits:
+    for hit in chain.from_iterable((hit, *hit.more) for hit in result.hits):
         block = [_heading(hit, paint)]
         left = left - len(hit.lines) if len(hit.lines) <= left else 0
         if left:
