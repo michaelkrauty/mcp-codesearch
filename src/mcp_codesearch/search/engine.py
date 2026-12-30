@@ -789,13 +789,14 @@ class Engine:
                 named = (self._line_of(member) or member.own for member in members)
                 numbers = sorted({*range(max(start, symbol.own - _HEAD), head), *named})
             numbers = numbers[:_MOST_LINES]
-            source = "\n".join(text[start - 1 : end])
-            matches = [match for pattern in focus if (match := pattern.search(source))]
-            found = {start + source.count("\n", 0, match.start()) for match in matches}
+            source = self._source(file, start, end)
+            matches = [match.span() for pattern in focus if (match := pattern.search(source))]
+            found = {start + source.count("\n", 0, place) for place in chain(*matches)}
             if not found <= {*numbers}:
                 beside = _HEAD // len(found)
                 around = {n for n in every if any(abs(n - line) <= beside for line in found)}
-                numbers = sorted({*numbers[: _MOST_LINES - len(around)], *around})
+                numbers = sorted({*numbers[: max(_MOST_LINES - len(around), 0)], *around})
+                numbers = numbers[:_MOST_LINES]  # if there are that many phrases
         lines = [(n, _clip(text[n - 1], focus)) for n in numbers if n <= len(text)]
         kind, name = (symbol.kind, symbol.title) if symbol else (None, None)
         return Hit(self._store.root, path, start, end, language, kind, name, score, lines)

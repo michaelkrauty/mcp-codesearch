@@ -924,9 +924,8 @@ def test_tests_are_not_shown_with_the_code_beside_them(code):
 def test_phrases_are_seen_in_a_long_hit(code):
     steps = "    a=1\n" * 150
     code.write("a.py", f"def run():\n{steps}    needle()\n{steps}")
-    code.write(
-        "b.py", f"class Run:\n    def start(self):\n{steps}    needle()\n    def stop(self): 1\n"
-    )
+    ends = "    def stop(self):\n        return needle\n"
+    code.write("b.py", f"class Run:\n    def start(self):\n{steps}    needle()\n{ends}{steps}")
     for query in (
         '"needle"',
         'fn:run "a=1" "needle"',
@@ -936,6 +935,11 @@ def test_phrases_are_seen_in_a_long_hit(code):
         for hit in ops.search(query).hits:
             assert "\n    needle()" in hit.text and len(hit.lines) <= 100
     assert "def stop" in hit.text
+    (hit,) = ops.search('class:run "stop(self):\n        return needle"').hits
+    assert "def stop(self):\n        return needle\n" in hit.text
+    many = " ".join(f'"step_{i}()"' for i in range(150))
+    code.write("c.py", "def walk():\n" + "".join(f"    step_{i}()\n" for i in range(150)))
+    assert len(ops.search(f"fn:walk {many}").hits[0].lines) == 100
 
 
 def test_what_a_piece_is_part_of(code):
