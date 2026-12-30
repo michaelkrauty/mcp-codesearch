@@ -9,7 +9,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 from mcp_codesearch import singletons
-from mcp_codesearch.ops.models import OpError, Scope
+from mcp_codesearch.ops.models import ErrorCode, OpError, Scope
 
 if TYPE_CHECKING:
     from vector_core import EmbeddingClient, GlobalVocabulary
@@ -238,13 +238,20 @@ def as_op_error(error: Exception) -> OpError:
     )
     from vector_core.storage.qdrant import QdrantConnectionError  # noqa: PLC0415
 
-    if isinstance(error, EmbeddingServiceError):
-        return OpError(str(error), "embedding_service_error")
-    if isinstance(
-        error,
-        (EmbeddingInputRejectedError, EmbeddingInputTooLongError, EmbeddingRequestTooLargeError),
-    ):
-        return OpError(str(error), "invalid_input")
+    from mcp_codesearch.services.indexing_service import IndexBusyError  # noqa: PLC0415
+
+    self_explanatory: dict[ErrorCode, tuple[type[Exception], ...]] = {
+        "conflict": (IndexBusyError,),
+        "embedding_service_error": (EmbeddingServiceError,),
+        "invalid_input": (
+            EmbeddingInputRejectedError,
+            EmbeddingInputTooLongError,
+            EmbeddingRequestTooLargeError,
+        ),
+    }
+    for code, kinds in self_explanatory.items():
+        if isinstance(error, kinds):
+            return OpError(str(error), code)
     if isinstance(error, (QdrantConnectionError, ResponseHandlingException)):
         return OpError(
             f"Qdrant is unavailable: {describe_exception(error)}. Check that it is running "

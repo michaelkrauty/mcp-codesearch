@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import shlex
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -13,6 +14,8 @@ from mcp_codesearch.ops.models import IndexInfo, IndexOpResult, OpError, Preview
 
 if TYPE_CHECKING:
     from mcp_codesearch.services.indexing_service import VocabularyRepairStats
+
+logger = logging.getLogger(__name__)
 
 
 async def _index(root: str, deps: Deps, **options: Any) -> IndexInfo:
@@ -45,11 +48,29 @@ async def ensure_index(root: str, deps: Deps = DEFAULT_DEPS) -> IndexInfo:
     """Bring the index of a codebase up to date before a search, building it on first use.
 
     Whoever waits for the search should not also wait for the embedding service to
-    come back, as an indexing command does.
+    come back, as an indexing command does, or for another process to finish a long
+    update. The search then uses what the index has.
     """
+    from mcp_codesearch.services.indexing_service import (  # noqa: PLC0415
+        UPDATE_WAIT,
+        IndexBusyError,
+    )
     from mcp_codesearch.settings import settings  # noqa: PLC0415
 
-    return await _index(root, deps, retry_timeout=settings.embedding_query_retry_timeout_seconds)
+    try:
+        return await _index(
+            root,
+            deps,
+            retry_timeout=settings.embedding_query_retry_timeout_seconds,
+            lock_timeout=UPDATE_WAIT,
+        )
+    except IndexBusyError as e:
+        storage = await deps.storage()
+        if await storage.collection_exists(storage.collection_name(root)):
+            return IndexInfo(updating=True)
+        raise OpError(
+            f"another process has just begun to index {root}; try again in a moment", "conflict"
+        ) from e
 
 
 async def run_index_status(path: str | None = None, *, deps: Deps = DEFAULT_DEPS) -> dict[str, Any]:
@@ -65,9 +86,19 @@ async def run_index(
     """Index a codebase: incrementally by default, from scratch with ``force``.
 
     The path becomes the root of an index, also inside a codebase that has one.
+    Another process that is already updating it goes first.
     """
+    from mcp_codesearch.services.indexing_service import (  # noqa: PLC0415
+        UPDATE_WAIT,
+        IndexBusyError,
+    )
+
     root = resolve_root(path)
-    info = await _index(root, deps, force=force)
+    try:
+        info = await _index(root, deps, force=force, lock_timeout=UPDATE_WAIT)
+    except IndexBusyError:
+        logger.warning("Another process is updating the index of %s. Waiting for it.", root)
+        info = await _index(root, deps, force=force)
     if info.changed or force:
         search = await deps.search_service()
         search.invalidate_cache(root)

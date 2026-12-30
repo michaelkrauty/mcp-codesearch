@@ -62,6 +62,15 @@ logger = logging.getLogger(__name__)
 INDEXING_BATCH_SIZE = 50  # Files per batch
 CONSISTENCY_LOCK_NAME = "codesearch_global_consistency"
 
+# Seconds to wait for another process that is updating the same index, which can take
+# hours. A search then uses what the index has, and a deletion is refused.
+UPDATE_WAIT = 5.0
+READ_WAIT = 0.5
+
+
+class IndexBusyError(TimeoutError):
+    """Another process holds the lock of an index, which it does for a whole update."""
+
 
 def _canonical_qdrant_identity(url: str) -> str:
     """Normalize common aliases that address the same local Qdrant endpoint."""
@@ -149,11 +158,12 @@ class VocabularyRepairStats(BaseModel):
 class ConsistentReadSnapshot:
     """Generation plus optional work prepared under its vocabulary lock."""
 
-    __slots__ = ("generation", "prepared")
+    __slots__ = ("generation", "prepared", "updating")
 
-    def __init__(self, generation: int, prepared: Any = None) -> None:
+    def __init__(self, generation: int, prepared: Any = None, updating: bool = False) -> None:
         self.generation = generation
         self.prepared = prepared
+        self.updating = updating  # another process has not finished updating the index
 
 
 class PreparedFile(BaseModel):
@@ -234,19 +244,26 @@ class IndexingService:
             timeout=self._consistency_timeout,
         )
 
-    def _collection_lock(
+    @asynccontextmanager
+    async def _collection_lock(
         self,
         collection: str,
         *,
         shared: bool = False,
         timeout: float | None = None,
-    ) -> AbstractAsyncContextManager[None]:
-        """Acquire one collection lock without allowing new readers to starve writers."""
-        return self._admitted_lock(
-            collection,
-            shared=shared,
-            timeout=timeout or self._collection_timeout,
-        )
+    ) -> AsyncIterator[None]:
+        """Acquire one collection lock without allowing new readers to starve writers.
+
+        Raises ``IndexBusyError`` if another process keeps it.
+        """
+        wait = UPDATE_WAIT if timeout is None else timeout
+        lock = self._admitted_lock(collection, shared=shared, timeout=wait)
+        async with AsyncExitStack() as held:
+            try:
+                await held.enter_async_context(lock)
+            except TimeoutError as e:
+                raise IndexBusyError("another process is updating this index") from e
+            yield
 
     async def _ensure_stale_locks_cleaned(self) -> None:
         """One-time cleanup of stale lock files (thread-safe)."""
@@ -267,6 +284,7 @@ class IndexingService:
         force: bool = False,
         *,
         retry_timeout: float | None = None,
+        lock_timeout: float | None = None,
     ) -> tuple[int, int, IndexingStats | None]:
         """
         Index a codebase (full or incremental).
@@ -280,6 +298,8 @@ class IndexingService:
             retry_timeout: Seconds to keep retrying each embedding request while
                 the service is unavailable. The default outlasts a restart of it,
                 which is too long for a caller that only wants to search.
+            lock_timeout: Seconds to wait for another process that is updating the
+                index before raising ``IndexBusyError``. The default is an hour.
 
         Returns:
             Tuple of (files_indexed, chunks_indexed, stats)
@@ -291,7 +311,8 @@ class IndexingService:
         await self.recover_pending_intents(skip={col_name} if force else None)
 
         # Acquire cross-process lock for this collection
-        async with self._collection_lock(col_name):
+        wait = self._collection_timeout if lock_timeout is None else lock_timeout
+        async with self._collection_lock(col_name, timeout=wait):
             # Close the gap between the pre-lock sweep and collection-lock
             # acquisition: another owner may have died and left an intent while
             # this request was waiting.
@@ -486,16 +507,18 @@ class IndexingService:
             codebase_path: Path to the codebase root
 
         Returns:
-            Status dict with file counts, pending changes, vocab stats
+            Status dict with file counts, pending changes, vocab stats. While another
+            process updates the index, they describe what it has stored so far.
         """
         abs_path = str(Path(codebase_path).resolve())
         col_name = self._storage.collection_name(abs_path)
         await self.recover_pending_intents()
 
-        async with self.consistent_read([col_name]):
+        async with self.consistent_read([col_name]) as snapshot:
             if not await self._storage.collection_exists(col_name):
                 return {
                     "indexed": False,
+                    "updating": snapshot.updating,
                     "path": abs_path,
                     "embedding_identity": self._describe_identity(),
                     "message": (
@@ -511,6 +534,7 @@ class IndexingService:
 
             return {
                 "indexed": True,
+                "updating": snapshot.updating,
                 "path": abs_path,
                 "collection": col_name,
                 "embedding_identity": self._describe_identity(),
@@ -614,15 +638,25 @@ class IndexingService:
         collections: list[str] | None = None,
         prepare: Callable[[], Any] | None = None,
     ) -> AsyncIterator[ConsistentReadSnapshot]:
-        """Prepare under a global snapshot, then retain only collection locks."""
+        """Prepare under a global snapshot, then retain only collection locks.
+
+        A process that updates an index has its collection lock all the time, but
+        needs the global lock for each commit. While there is one, the read retains
+        the global lock instead, so that nothing is committed before it is over.
+        """
         while True:
-            retry = False
+            retry = updating = False
             generation = 0
             prepared: Any = None
-            async with AsyncExitStack() as stack:
+            async with AsyncExitStack() as held:
                 for collection in sorted(set(collections or [])):
-                    await stack.enter_async_context(self._collection_lock(collection, shared=True))
-                async with self._consistency_lock(shared=True):
+                    lock = self._collection_lock(collection, shared=True, timeout=READ_WAIT)
+                    try:
+                        await held.enter_async_context(lock)
+                    except IndexBusyError:
+                        updating = True
+                async with AsyncExitStack() as preparation:
+                    await preparation.enter_async_context(self._consistency_lock(shared=True))
                     if await _run_sync(self._journal.list):
                         retry = True
                     else:
@@ -631,8 +665,10 @@ class IndexingService:
                             await _run_sync(self._global_vocab.invalidate_cache)
                             self._observed_generation = generation
                         prepared = await _run_sync(prepare) if prepare else None
+                        if updating:
+                            held.push_async_exit(preparation.pop_all())
                 if not retry:
-                    yield ConsistentReadSnapshot(generation, prepared)
+                    yield ConsistentReadSnapshot(generation, prepared, updating)
                     return
             # A writer that died releases flock but leaves its intent. Repair it
             # under the exclusive lock, then retry the shared acquisition.

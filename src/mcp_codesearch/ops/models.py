@@ -54,6 +54,7 @@ class IndexInfo:
     files_indexed: int = 0
     chunks_indexed: int = 0
     stats: IndexingStats | None = None
+    updating: bool = False  # by another process, so that this one did nothing
 
     @property
     def changed(self) -> bool:
@@ -64,6 +65,11 @@ class IndexInfo:
     @property
     def note(self) -> str:
         """One-line summary of the indexing activity, or ``""`` when nothing changed."""
+        if self.updating:
+            return (
+                "another process is updating the index, so the results can be incomplete "
+                "or out of date"
+            )
         stats = self.stats
         if stats is None or not self.changed:
             return ""

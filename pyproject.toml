@@ -1,6 +1,6 @@
 [project]
 name = "mcp-codesearch"
-version = "3.2.1"
+version = "3.2.2"
 description = "Semantic code search CLI and MCP server using Qdrant and OpenAI-compatible embeddings"
 readme = "README.md"
 license = "Apache-2.0"

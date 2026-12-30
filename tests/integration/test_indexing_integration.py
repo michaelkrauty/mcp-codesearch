@@ -1,16 +1,19 @@
 """Integration tests for indexing functionality with real Qdrant and embeddings."""
 
 import asyncio
+import json
 import subprocess
 
 import pytest
 
+from mcp_codesearch import singletons
 from mcp_codesearch.server import (
     code_search,
     index_codebase,
     index_status,
     manage_collections,
 )
+from mcp_codesearch.services import indexing_service
 from mcp_codesearch.storage.qdrant import QdrantStorage, collection_name
 
 from .conftest import error_contains, is_error_result, requires_full_stack, requires_qdrant
@@ -230,6 +233,43 @@ def main(): print("modified_marker_xyz")
 
         assert "+1 added, ~1 modified, -1 deleted" in result
         assert "added.py" in result and "utils.py" not in result
+
+    @requires_full_stack
+    async def test_searches_go_on_while_the_index_is_built(self, git_codebase, monkeypatch):
+        """A first index can take hours, which is too long to wait for."""
+        monkeypatch.setattr(indexing_service, "UPDATE_WAIT", 0.1)
+        monkeypatch.setattr(indexing_service, "INDEXING_BATCH_SIZE", 1)
+        embedder = await singletons.get_embedder()
+        embed_all, first_file_stored, go_on = embedder.embed_all, asyncio.Event(), asyncio.Event()
+        batches = 0
+
+        async def embed_and_wait(*args, **kwargs):
+            nonlocal batches
+            batches += 1
+            if batches == 2:
+                first_file_stored.set()
+                await go_on.wait()
+            return await embed_all(*args, **kwargs)
+
+        monkeypatch.setattr(embedder, "embed_all", embed_and_wait)
+        path = str(git_codebase)
+
+        async def search():
+            found = json.loads(await code_search(query="function", path=path, output_format="json"))
+            return {hit["path"] for hit in found["results"]}, " ".join(found["notes"])
+
+        build = asyncio.create_task(index_codebase(path=path))
+        try:
+            await asyncio.wait_for(first_file_stored.wait(), 60)
+            files, notes = await search()
+            assert len(files) == 1 and "another process is updating the index" in notes
+            status = await index_status(path=path)
+            assert "Indexed files: 1\n" in status and "  Added: 1\n" in status
+            assert "Another process is updating the index." in status
+        finally:
+            go_on.set()
+        assert "indexed 2 files" in await build
+        assert await search() == ({"src/main.py", "src/utils.py"}, "")
 
 
 class TestCleanupOrphans:
