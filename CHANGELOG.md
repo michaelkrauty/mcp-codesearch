@@ -4,7 +4,7 @@
 
 ### Changed
 
-- The answer to a question is in the output more often, so that no file has to be opened. The best two hits now bring what else fits the query in their files, as long as that is no more than 100 and 40 lines together, and the output has up to 200 lines of code instead of 150. With 106 questions about 12 projects, the lines with the answer were shown in 73 cases instead of 51. With `--json`, these places are in `more_in_file` of a result.
+- The answer to a question is in the output more often, so that no file has to be opened. The best hit for a description now brings what else fits it in the same file, up to 100 lines together. With 106 questions about 12 projects, the lines with the answer were shown in 73 cases instead of 51, and the output was no longer than before. With `--json`, these places are in `more_in_file` of this result. In a search in several codebases at once, nothing changes.
 
 ### Fixed
 

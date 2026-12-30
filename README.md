@@ -38,7 +38,7 @@ codesearch similar -F snippet.py             # code like that in a file, or on s
 codesearch refs WorkerPool                   # lines with a name, and what they are part of
 ```
 
-The first hits are shown with their code, short functions as a whole and long classes by their members, and further hits only with their place. The best two hits bring what else fits the query in their files, as long as that is no more than 100 and 40 lines together. Useful options are `-n` for the number of hits, `-l` for a language, `--files` for paths only, and `--json`. `codesearch --help` lists all of them.
+The first hits are shown with their code, short functions as a whole and long classes by their members, and further hits only with their place. The best hit for a description also brings what else fits it in the same file, up to 100 lines together, unless several codebases are searched at once. Useful options are `-n` for the number of hits, `-l` for a language, `--files` for paths only, and `--json`. `codesearch --help` lists all of them.
 
 | Query | Finds |
 |---|---|

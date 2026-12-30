@@ -815,7 +815,7 @@ NOISE = "".join(
 )
 
 
-def test_the_best_files_are_shown_with_all_that_fits(code):
+def test_the_best_hit_brings_all_that_fits_in_its_file(code):
     steps = "".join(f"    total += upload(part, {i})  # retry the upload\n" for i in range(60))
     code.write(
         "src/upload.py",
@@ -832,9 +832,8 @@ def test_the_best_files_are_shown_with_all_that_fits(code):
     assert first.last - first.first > 25  # neighboring pieces of a long function in one
     assert [part.name for part in first.more] == ["failed", "give_up"]
     assert sum(len(part.lines) for part in (first, *first.more)) <= 100
-    assert second.path == "src/other.py"
-    assert {part.name for part in (second, *second.more)} == {"upload", "retry"}
-    assert all(not hit.more for hit in ops.search("retry upload", per_file=True).hits)
+    assert second.path == "src/other.py" and not second.more
+    assert not ops.search("retry upload", per_file=True).hits[0].more
     assert not ops.search('"upload"').hits[0].more  # Every place counts there.
 
 
@@ -852,6 +851,29 @@ def test_every_line_is_shown_only_once(code):
     code.write("a.py", "".join(retrying(f"retry_upload_{i}", 27) for i in range(4)))
     numbers = [n for start, end, _ in shown("retry upload") for n in range(start, end + 1)]
     assert sorted(numbers) == [*range(1, 113)]
+    code.write("a.py", "def begin(): retry\ndef retry(): pass\ndef end(): retry\n")
+    assert shown("retry") == [(2, 2, "retry"), (1, 1, "begin"), (3, 3, "end")]
+    code.write("a.py", "def begin(): pass\ndef retry(): pass\ndef end(): pass\n")
+    assert shown("retry") == [(2, 2, "retry")]
+
+
+def test_blank_lines_count_too(code):
+    line = "    total += upload(part, 13)  # retry the upload\n"
+    code.write("a.py", "def retry_upload(part):\n" + (line * 17 + "\n") * 5 + line * 14)
+    (hit, *_) = ops.search("retry upload").hits
+    assert (hit.first, hit.last, len(hit.lines), hit.more) == (1, 90, 90, ())
+    assert hit.text.count("\n\n") == 4
+
+
+def test_hits_in_several_codebases_bring_no_more(repo, tmp_path):
+    source = "".join(retrying(f"retry_upload_{i}", 8) for i in range(10))
+    for path in ("a.py", "src/a.py", "lib/a.py", "../other/a.py"):
+        repo.write(path, source)
+    repo.write(".gitignore", "lib/\n")
+    for paths in ([], ["lib"], ["../other"], ["a.py", "src"]):
+        assert ops.search("retry upload", paths).hits[0].more
+    for paths in ([".", "../other"], ["../other", "."], ["src", "lib"], ["lib", "../other"]):
+        assert not any(hit.more for hit in ops.search("retry upload", paths).hits)
 
 
 def test_the_best_hit_stays_the_first(code):
@@ -862,19 +884,28 @@ def test_the_best_hit_stays_the_first(code):
 
 
 def test_the_rest_of_a_piece_is_not_lost(code):
-    after = '\n\ndef after():\n    print("retry the other request")\n'
-    code.write("a.py", retrying("retry", 21) + after)
+    after = '\n\ndef after():\n    print("{}")\n'
+    code.write("a.py", retrying("retry", 21) + after.format("retry the other request"))
     for query in ("retry", '"retry"', '"retry" upload'):
-        assert [part[1] for part in shown(query)] == [22, 26]
-    code.write("a.py", retrying("retry", 21) + "\n\ndef after():\n    pass\n")
-    assert [part[1] for part in shown("retry")] == [22]
+        assert shown(query) == [(1, 22, "retry"), (25, 26, "after")]
+    code.write("a.py", retrying("retry", 21) + after.format("retrying"))
+    for query in ('"retry"', '"retry" upload'):
+        assert shown(query) == [(1, 22, "retry"), (25, 26, "after")]
+    assert shown("retry") == [(1, 22, "retry")]
+
+
+def test_the_rest_of_a_piece_comes_later_without_the_phrase(code, tmp_path):
+    code.write("a.py", retrying("retry", 21) + "\n\ndef after(upload): pass\n")
+    code.write(f"{tmp_path}/other/b.py", 'print("retry")\n')
+    *places, last = shown('"retry" upload', paths=[".", f"{tmp_path}/other"])
+    assert sorted(places) == [(1, 1, None), (1, 22, "retry")] and last == (25, 25, "after")
 
 
 def test_many_matches_in_one_file_take_no_longer(code):
     code.write("a.py", "".join(retrying(f"retry_upload_{i}", 8) for i in range(1000)))
     code.find("retry")
     start = time.process_time()
-    assert len(ops.search('"retry" upload', limit=1).hits[0].more) == 10
+    assert len(ops.search('"retry" upload', limit=1).hits[0].more) == 9
     assert time.process_time() - start < 1
 
 

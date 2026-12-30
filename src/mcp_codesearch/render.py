@@ -13,7 +13,7 @@ from mcp_codesearch.ops import Result
 from mcp_codesearch.search.engine import Hit
 
 # How many lines of code to show. Further hits are only listed.
-_MOST_LINES = 200
+_MOST_LINES = 150
 
 # Control characters except tab and newline, and those that change the direction of text.
 _CONTROLS = re.compile(r"[\x00-\x08\x0b-\x1f\x7f-\x9f\u202a-\u202e\u2066-\u2069]")
