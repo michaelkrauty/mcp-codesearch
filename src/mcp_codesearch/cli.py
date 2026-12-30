@@ -7,7 +7,6 @@ are on stdout too. What a command needs is loaded when it runs, so that all star
 from __future__ import annotations
 
 import argparse
-import logging
 import os
 import re
 import sys
@@ -15,7 +14,7 @@ from collections.abc import Callable, Sequence
 from pathlib import Path
 from typing import Any, NoReturn
 
-from mcp_codesearch import __version__
+from mcp_codesearch import __version__, log
 from mcp_codesearch.errors import CodesearchError
 
 _DESCRIPTION = """\
@@ -55,10 +54,25 @@ def _positive(value: str) -> int:
 
 
 class _Parser(argparse.ArgumentParser):
-    """Reports errors in the usage like any others."""
+    """Reports errors in the usage like any others, and starts fast."""
+
+    _shows_help = False
 
     def error(self, message: str) -> NoReturn:
         raise CodesearchError(f"{message}. See '{self.prog} --help'.")
+
+    def format_help(self) -> str:
+        self._shows_help = True
+        return super().format_help()
+
+    def _get_formatter(self) -> Any:
+        """What formats the help. Each new option is tried with it, but it takes long to load."""
+        return super()._get_formatter() if self._shows_help else _Untried()
+
+
+class _Untried:
+    def __getattr__(self, name: str) -> Callable[..., str]:
+        return lambda *_: ""
 
 
 def _parser(command: str) -> argparse.ArgumentParser:
@@ -116,7 +130,7 @@ def _parser(command: str) -> argparse.ArgumentParser:
     add("-q", "--quiet", action="store_true", help="print no notes")
     add("-v", "--verbose", action="store_true", help="print what is done")
     if is_search:
-        parser.add_argument("--version", action="version", version=f"codesearch {__version__}")
+        add("--version", action="store_true", help="print the version")
     return parser
 
 
@@ -127,6 +141,9 @@ def _parser(command: str) -> argparse.ArgumentParser:
 
 def _search(args: argparse.Namespace) -> None:
     """Find code by what it does, by name or by exact text."""
+    if args.version:
+        print(f"codesearch {__version__}")
+        return
     from mcp_codesearch import ops, render  # noqa: PLC0415
 
     result = ops.search(
@@ -308,12 +325,10 @@ def _run(arguments: list[str]) -> int:
             args.query += words
         else:
             args = _parser(command).parse_args([*arguments, *(["--", *words] if words else [])])
-        quiet, verbose = getattr(args, "quiet", False), getattr(args, "verbose", False)
-        level = logging.INFO if verbose else logging.ERROR if quiet else logging.WARNING
-        logging.basicConfig(level=level, format="%(message)s", force=True)
+        log.quiet, log.verbose = getattr(args, "quiet", False), getattr(args, "verbose", False)
         _COMMANDS[command](args)
         return 0
-    except SystemExit as e:  # after --help or --version
+    except SystemExit as e:  # after --help
         return int(e.code or 0)
     except BrokenPipeError:
         raise
@@ -327,7 +342,10 @@ def _fail(error: Exception, *, json_mode: bool) -> int:
         code, message = error.code, str(error)
     else:
         code, message = "internal_error", f"{type(error).__name__}: {error}"
-        logging.info("Unexpected failure", exc_info=error)
+        if log.verbose:
+            import traceback  # noqa: PLC0415
+
+            traceback.print_exception(error)
     message = message.encode(errors="backslashreplace").decode()
     if json_mode:
         from mcp_codesearch.render import dump  # noqa: PLC0415

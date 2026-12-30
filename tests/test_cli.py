@@ -212,11 +212,14 @@ def test_wrong_usage(run, arguments, message):
     assert error["code"] == ("git_error" if expected == 1 else "invalid_input")
 
 
-def test_unexpected_failures(run, monkeypatch, caplog):
+def test_unexpected_failures(run, monkeypatch):
     monkeypatch.setattr(ops, "search", lambda *_, **__: 1 / 0)
-    assert run("a") == (1, "", "Error: ZeroDivisionError: division by zero\n")
+    message = "Error: ZeroDivisionError: division by zero\n"
+    assert run("a") == (1, "", message)
     assert json.loads(run("a", "--json")[1])["error"]["code"] == "internal_error"
-    monkeypatch.undo()
+    err = run("a", "-v")[2]
+    assert err.startswith("Traceback ") and err.endswith(message)
+    assert run("a")[2] == message
 
 
 def test_bad_settings_are_an_error(run, monkeypatch):
@@ -334,8 +337,13 @@ def test_an_interrupt_ends_all_processes(code):
     )  # at once, as nobody has it open
 
 
-def test_starting_loads_little():
-    code = "import sys; from mcp_codesearch import ops, render; print(*sorted(sys.modules))"
-    done = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, check=True)
-    slow = {"asyncio", "mcp", "pydantic", "pathspec", "tree_sitter", "numpy", "urllib.request"}
+def test_a_search_loads_little(run, code):
+    run("greet people")
+    program = (
+        "import sys; from mcp_codesearch.cli import main; main(); print(*sys.modules, sep='\\n')"
+    )
+    command = [sys.executable, "-c", program, "greet people", "-n", "3"]
+    done = subprocess.run(command, capture_output=True, text=True, check=True)
+    assert done.stdout.startswith("src/greeting.py:1-")
+    slow = {"inspect", "logging", "mcp", "pathspec", "pydantic", "shutil", "tree_sitter"}
     assert slow.isdisjoint(done.stdout.split())
