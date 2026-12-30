@@ -240,14 +240,15 @@ class Engine:
         with_phrases = self._ranked(text, exact, complete=True) if exact else ()
         found = chain(((piece, score + 1) for piece, score in with_phrases), ranked)
         wanted = {*query_words(text)}
+        any_word = _any_of(wanted)
         patterns = [_pattern(phrase) for phrase in query.phrases]
         focus = patterns[0] if patterns else None
 
         def fits(file: int, first: int, last: int, score: float) -> bool:
             """Whether lines have what their score says: the phrases, or a word of the text."""
-            if score < 1:
-                return not wanted.isdisjoint(self._words(file, first, last))
             source = self._source(file, first, last)
+            if score < 1:
+                return self._store.would_find(any_word, keywords(words(source)))
             return all(pattern.search(source) for pattern in patterns)
 
         def show(piece: Candidate, score: float, most: int = 0) -> Hit | None:
@@ -268,7 +269,8 @@ class Engine:
                 if part:  # Most of a function is hard to understand without the rest.
                     start, end = min(first, part.first), max(last, part.last)
                     if end - start < min(most or _SHORT, _SHORT):
-                        around = self._new(piece.file, start, end)
+                        tests = () if piece.is_test else self._test_modules[piece.file]
+                        around = self._new(piece.file, start, end, tests)
                         place = next(lines for lines in around if lines[0] <= first <= lines[1])
                 self._shown[piece.file].append(place)
                 return self._hit(piece.file, *place, part, score, focus)
@@ -290,11 +292,14 @@ class Engine:
                 with_more = False
                 yield hit
 
-    def _new(self, file: int, start: int, end: int) -> Iterator[tuple[int, int]]:
-        """Where some lines are not shown yet, without blank lines at the ends."""
+    def _new(
+        self, file: int, start: int, end: int, without: Iterable[tuple[int, int]] = ()
+    ) -> Iterator[tuple[int, int]]:
+        """Where some lines are not shown yet, ``without`` others and blank ones at the ends."""
         lines = self._text_lines(file)
-        shown = (place for place in self._shown[file] if place[0] <= end and start <= place[1])
-        for first, last in [*sorted(shown), (end + 1, end + 1)]:
+        places = chain(self._shown[file], without)
+        inside = (place for place in places if place[0] <= end and start <= place[1])
+        for first, last in [*sorted(inside), (end + 1, end + 1)]:
             some = enumerate(lines[start - 1 : first - 1], start)
             # The index has the same notion of what is blank.
             new = [number for number, line in some if line.strip(whitespace)]
@@ -349,8 +354,9 @@ class Engine:
             self.is_exact = True
             exact = [symbol for score, symbol in scored if score == best]
             self._define(".".join(filter(None, [self._query.type, name])), exact)
+        focus = patterns[0] if patterns else None
         for score, symbol in sorted(scored, key=lambda item: item[0], reverse=True):
-            yield self._hit(symbol.file, symbol.first, symbol.last, symbol, score)
+            yield self._hit(symbol.file, symbol.first, symbol.last, symbol, score, focus)
 
     def _named(self) -> Iterator[tuple[_Symbol, float]]:
         """The definitions whose names contain the wanted one, and how close they are.
@@ -512,8 +518,7 @@ class Engine:
                 f"SELECT piece, min(score) FROM (SELECT rowid AS piece, rank AS score {found}) "
                 "JOIN chunks ON id = piece GROUP BY file ORDER BY min(score) LIMIT ?"
             )
-        match = " OR ".join(f'"{word}"' for word in wanted)
-        rows = self._store.db.execute(statement, (match, *pieces, self._most))
+        rows = self._store.db.execute(statement, (_any_of(wanted), *pieces, self._most))
         return [row[0] for row in rows]
 
     def _vectors(self, among: Collection[int] | None) -> list[tuple[int, bytes]]:
@@ -744,7 +749,8 @@ class Engine:
         def matching(symbol: _Symbol) -> tuple[int, int]:
             start, end = max(symbol.first, piece.first), min(symbol.last, piece.last)
             title = {part for word in words(symbol.title) for part in split(word)}
-            return len(wanted & title), len(wanted & self._words(piece.file, start, end))
+            text = {*keywords(words(self._source(piece.file, start, end))).split()}
+            return len(wanted & title), len(wanted & text)
 
         # The end of a definition can be in the same piece as the beginning of the next.
         inside = [*begun, *(symbol for symbol in around if symbol.last < piece.last)]
@@ -766,10 +772,11 @@ class Engine:
         score: float,
         focus: re.Pattern[str] | None = None,
     ) -> Hit:
-        """Show some lines. ``focus`` is what has to be seen of a long one."""
+        """Show some lines. ``focus`` is what has to be seen of many, and of a long one."""
         path, language = self._files[file]
-        numbers = list(range(start, end + 1))
-        if len(numbers) > _MOST_LINES:
+        text = self._text_lines(file)
+        numbers = every = [*range(start, min(end, len(text)) + 1)]
+        if len(every) > _MOST_LINES:
             members = [
                 member
                 for member in self._symbols(file)
@@ -783,7 +790,10 @@ class Engine:
                 named = (self._line_of(member) or member.own for member in members)
                 numbers = sorted({*range(max(start, symbol.own - _HEAD), head), *named})
             numbers = numbers[:_MOST_LINES]
-        text = self._text_lines(file)
+            found = [i for i, n in enumerate(every) if focus and focus.search(text[n - 1])]
+            if found and all(every[i] not in numbers for i in found):
+                around = every[max(0, found[0] - _HEAD) : found[0] + _HEAD]
+                numbers = sorted({*numbers[: _MOST_LINES - len(around)], *around})
         lines = [(n, _clip(text[n - 1], focus)) for n in numbers if n <= len(text)]
         kind, name = (symbol.kind, symbol.title) if symbol else (None, None)
         return Hit(self._store.root, path, start, end, language, kind, name, score, lines)
@@ -791,10 +801,6 @@ class Engine:
     def _source(self, file: int, start: int, end: int) -> str:
         """Some lines of a file."""
         return "\n".join(self._text_lines(file)[start - 1 : end])
-
-    def _words(self, file: int, start: int, end: int) -> set[str]:
-        """The words in some lines of a file, and the parts of its identifiers."""
-        return {*keywords(words(self._source(file, start, end))).split()}
 
     def _text_lines(self, file: int) -> list[str]:
         if file not in self._lines:
@@ -838,6 +844,11 @@ def _word(name: str) -> re.Pattern[str]:
 def _matching(lines: list[str], pattern: re.Pattern[str]) -> Iterator[int]:
     """The numbers of the lines in which something is found."""
     return (number for number, line in enumerate(lines, 1) if pattern.search(line))
+
+
+def _any_of(words: Iterable[str]) -> str:
+    """What finds in the index whatever has one of the words."""
+    return " OR ".join(f'"{word}"' for word in words)
 
 
 def _pattern(phrase: str) -> re.Pattern[str]:

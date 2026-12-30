@@ -885,12 +885,11 @@ def test_the_best_hit_stays_the_first(code):
 
 def test_the_rest_of_a_piece_is_not_lost(code):
     after = '\n\ndef after():\n    print("{}")\n'
-    code.write("a.py", retrying("retry", 21) + after.format("retry the other request"))
-    for query in ("retry", '"retry"', '"retry" upload'):
-        assert shown(query) == [(1, 22, "retry"), (25, 26, "after")]
-    code.write("a.py", retrying("retry", 21) + after.format("retrying"))
-    for query in ('"retry"', '"retry" upload'):
-        assert shown(query) == [(1, 22, "retry"), (25, 26, "after")]
+    for text in ("retry the other request", "retrying"):
+        code.write("a.py", retrying("retry", 21) + after.format(text))
+        for query in ("retry", "how it retries", '"retry"', '"retry" upload'):
+            assert shown(query) == [(1, 22, "retry"), (25, 26, "after")]
+    code.write("a.py", retrying("retry", 21) + after.format("something else"))
     assert shown("retry") == [(1, 22, "retry")]
 
 
@@ -913,6 +912,23 @@ def test_tests_are_not_shown_with_the_code_beside_them(code):
     code.write("src/port.rs", RUST + "// More about ports\n" * 100)
     (hit, *_) = ops.search("allocate a free port in the range").hits
     assert hit.name == "allocate" and "tests" not in "".join(part.text for part in hit.more)
+    lines = "        measure(a, b, unit, digits);\n" * 25
+    tests = "    #[cfg(test)]\n    mod tests { fn check() { upload(); } }\n"
+    code.write("src/port.rs", f"mod upload {{\n    fn run() {{\n{lines}    }}\n{tests}}}\n")
+    for query in ("measure upload", "measure upload scope:impl"):
+        assert shown(query)[0] == (1, 28, "upload")
+
+
+def test_a_phrase_is_seen_in_a_long_hit(code):
+    steps = "    a=1\n" * 150
+    code.write("a.py", f"def run():\n{steps}    needle()\n{steps}")
+    code.write(
+        "b.py", f"class Run:\n    def start(self):\n{steps}    needle()\n    def stop(self): 1\n"
+    )
+    for query in ('"needle"', 'fn:run "needle"', 'class:run "needle"'):
+        for hit in ops.search(query).hits:
+            assert "\n    needle()" in hit.text and len(hit.lines) <= 100
+    assert "def stop" in hit.text
 
 
 def test_what_a_piece_is_part_of(code):

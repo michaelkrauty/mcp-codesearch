@@ -10,6 +10,8 @@
 
 - Matches directly after a function that was already shown could be missing from the results.
 - A hit that filled the output to the last line was not shown.
+- A long function or class that was found by an exact phrase was shown without the line that has it.
+- A short Rust module could be shown together with the tests in it, even with `scope:impl`.
 
 ## [4.1.0] - 2026-12-30
 
