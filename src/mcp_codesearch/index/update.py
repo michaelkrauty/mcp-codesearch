@@ -84,8 +84,6 @@ def update(store: Store, *, wait: float) -> Update:
                 with store.writing():
                     for task, content in chain([first], islice(contents, _BATCH)):
                         modified += _store(store, task, content)
-        if len(tasks) > _BATCH:  # Closing does not do this, as it would be slow every time.
-            store.db.execute("PRAGMA wal_checkpoint(TRUNCATE)")
     added = sum(task.file is None for task in tasks)
     return Update(added, modified, len(gone), time.monotonic() - started)
 

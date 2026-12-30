@@ -1,5 +1,11 @@
 # Changelog
 
+## [4.2.1] - 2026-12-30
+
+### Fixed
+
+- The log of changes beside an index (`*.db-wal`) grew with every change of the code, without an end, as SQLite only starts it over in a process that goes on writing, and every search is a process of its own. Each search had to read all of it. Now it is emptied when it has more than 4 MB.
+
 ## [4.2.0] - 2026-12-30
 
 ### Changed

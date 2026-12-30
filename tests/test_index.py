@@ -7,6 +7,7 @@ import shutil
 import sqlite3
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 import pytest
@@ -200,6 +201,25 @@ def test_a_query_sees_one_state_of_the_index(code):
             "delta.py",
             "charlie.py",
         ]
+
+
+def test_the_log_does_not_grow_from_search_to_search(code, monkeypatch):
+    monkeypatch.setattr("mcp_codesearch.index.store._LONG_LOG", 100_000)
+
+    def size_after(change: int) -> int:
+        """How long the log is after a file has changed and a search has noticed that."""
+        code.write("a.py", "".join(FUNCTION.format(f"name_{change}_{i}") for i in range(20)))
+        assert code.find(f"name_{change}_7") == ["a.py:15"]
+        return os.path.getsize(f"{ops.status()['index_file']}-wal")
+
+    assert max(map(size_after, range(20))) <= 100_000
+    with Store(str(code.root)) as other, other.reading():
+        other.known()
+        started = time.monotonic()
+        # It cannot be cut while it is in use, but nobody has to wait for that.
+        assert max(map(size_after, range(20, 30))) > 100_000
+        assert time.monotonic() - started < 20
+    assert os.path.getsize(f"{other.path}-wal") == 0
 
 
 def test_a_new_index_waits_for_its_turn(code):
