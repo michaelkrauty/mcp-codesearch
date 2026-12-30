@@ -8,6 +8,7 @@ import sys
 from bisect import bisect_right
 from collections import defaultdict, deque
 from collections.abc import Collection, Iterable, Iterator, Sequence
+from functools import lru_cache
 from itertools import chain
 from string import whitespace
 from typing import NamedTuple
@@ -44,7 +45,7 @@ _EXACT = 0.95
 _FEW = 3
 # What a name belongs to where it is used, such as ``pool`` in ``self.pool[0].name``.
 _BEFORE = re.compile(
-    r"(\w+)(?:\([^()]*\)|\[[^\[\]]*\]|(?:::)?<[^<>]*>)*(?:\.prototype)?"
+    r"(?<!\w)(\w++)(?:\([^()]*\)|\[[^\[\]]*\]|(?:::)?<[^<>]*>)*(?:\.prototype)?"
     r"[?!&]*\s*(?:(?:\.|::|->)\s*|:)[#$]?\Z"
 )
 _CALL = re.compile(r"(?:!|\?\.)?\s*\(|(?:::)?<(?:[^<>()]|<[^<>()]*>)*>\s*\(")
@@ -169,6 +170,7 @@ class Engine:
         self.name = name
         self._defined: frozenset[_Symbol] = frozenset()
         self._shown: defaultdict[int, list[tuple[int, int]]] = defaultdict(list)
+        self._texts: dict[int, str] = {}
         self._lines: dict[int, list[str]] = {}
         self._outlines: dict[int, list[_Symbol]] = {}
         rows = store.db.execute("SELECT id, path, language FROM files")
@@ -577,8 +579,8 @@ class Engine:
                     if not owner or _is_in(symbol.parent, owner):
                         yield self._hit(file, line, line, symbol, 1.0, [pattern])
         for file in files:
-            numbers = _matching(self._text_lines(file), pattern)
-            for number, around in self._around(file, numbers):
+            matches = _matches(self._text(file), pattern)
+            for number, around in self._around(file, dict(matches)):
                 if number not in definitions[file]:
                     innermost = around[-1] if around else None
                     yield self._hit(file, number, number, innermost, 1.0, [pattern])
@@ -618,49 +620,27 @@ class Engine:
         path, language = self._files[file]
         if language in PROSE | DATA:
             return
-        pattern = _word(name.name)
-        lines = self._text_lines(file)
-        code = Code(lines, grammar_of(path, language))
+        text = self._text(file)
+        possible = [
+            (number, match.start(), fits)
+            for number, match in _matches(text, _word(name.name))
+            if (fits := _fits(match, name, language)) is not False
+        ]
+        if not possible:  # Most files with a common name have other things that are called so.
+            return
+        code = Code(self._text_lines(file), grammar_of(path, language))
         seen = set()
-        for number, around in self._around(file, _matching(lines, pattern)):
+        places = self._around(file, [number for number, *_ in possible])
+        for (number, start, fits), (_, around) in zip(possible, places, strict=True):
             symbol = around[-1] if around else None
             if symbol in seen or (
                 symbol and symbol.name == name.name and number == self._line_of(symbol)
             ):
                 continue
-            for match in pattern.finditer(lines[number - 1]):
-                if self._is_use(file, number, match, symbol) and code.is_at(number, match.start()):
-                    seen.add(symbol)
-                    yield number, around
-                    break
-
-    def _is_use(self, file: int, number: int, match: re.Match[str], symbol: _Symbol | None) -> bool:
-        """Whether a name in a line seems to be the wanted one, by what is around it."""
-        assert self.name
-        line = match.string
-        is_call = (
-            _CALL.match(line, match.end()) is not None
-            or self._files[file][1] in BARE_CALLS
-            or _DECORATOR.search(line[: match.start()]) is not None
-        )
-        if self.name.is_plain and not is_call:
-            return False
-        if not self.name.owners:
-            return True
-        lines = self._text_lines(file)
-        text = "\n".join([*lines[max(number - 3, 0) : number - 1], line[: match.start()]])
-        before = _BEFORE.search(text[-200:])
-        owners = self.name.owners
-        if before and before[1] not in _SELF:
-            return any(not _parts(owner).isdisjoint(_parts(before[1])) for owner in owners)
-        if before is None and self.name.is_free:
-            return True  # as it can be imported from its module
-        if symbol is None or not (before or is_call):
-            return False
-        around = symbol.parent if symbol.kind in KINDS["function"] else symbol.title
-        # A subclass is often called like its parent, as in ``ThreadPool`` for ``Pool``.
-        ends = {_singular(split(part)[-1]) for part in (around or "").split(".")}
-        return any(_singular(split(owner)[-1]) in ends for owner in owners)
+            column = start - text.rfind("\n", 0, start) - 1
+            if (fits or (symbol and _is_part(symbol, name))) and code.is_at(number, column):
+                seen.add(symbol)
+                yield number, around
 
     def _files_with(self, name: str) -> list[int]:
         """The files with a name, those first that matter most, and tests last."""
@@ -813,10 +793,15 @@ class Engine:
         return self._lines[file]
 
     def _text(self, file: int) -> str:
-        try:
-            return read_source(self._store.root, self._files[file][0]) or ""
-        except OSError:  # it has gone since the index was updated
-            return ""
+        if file not in self._texts:
+            if len(self._texts) > _MOST_TEXTS:
+                self._texts.clear()
+            try:
+                text = read_source(self._store.root, self._files[file][0])
+            except OSError:  # it has gone since the index was updated
+                text = None
+            self._texts[file] = text or ""
+        return self._texts[file]
 
 
 def _is_changed(path: str, changed: Collection[str]) -> bool:
@@ -833,20 +818,59 @@ def _is_in(parent: str | None, owner: str) -> bool:
     return f".{parent}".endswith(f".{owner}")
 
 
-def _parts(name: str) -> set[str]:
+@lru_cache(maxsize=1 << 12)
+def _parts(name: str) -> frozenset[str]:
     """The words by which something can be known to be an instance of a type, or many."""
     whole, *parts = split(name)
-    return {_singular(whole), *(_singular(part) for part in parts if len(part) > 2)}
+    return frozenset({_singular(whole), *(_singular(part) for part in parts if len(part) > 2)})
+
+
+def _fits(match: re.Match[str], name: Name, language: str) -> bool | None:
+    """Whether something seems to be what a name means, by what is before and after it.
+
+    None if that depends on what it is a part of.
+    """
+    text = match.string
+    start, end = match.span()
+    line = text.rfind("\n", 0, start) + 1
+    is_call = (
+        _CALL.match(text[end : text.find("\n", end) + 1 or None]) is not None
+        or language in BARE_CALLS
+        or _DECORATOR.search(text, line, start) is not None
+    )
+    if name.is_plain and not is_call:
+        return False
+    if not name.owners:
+        return True
+    before = _BEFORE.search(text, max(start - 200, 0), start)
+    if before and before[1] not in _SELF:
+        return any(not _parts(owner).isdisjoint(_parts(before[1])) for owner in name.owners)
+    if before is None and name.is_free:
+        return True  # as it can be imported from its module
+    return None if before or is_call else False
+
+
+def _is_part(symbol: _Symbol, name: Name) -> bool:
+    """Whether a definition is in what a name belongs to, or in something like that."""
+    around = symbol.parent if symbol.kind in KINDS["function"] else symbol.title
+    # A subclass is often called like its parent, as in ``ThreadPool`` for ``Pool``.
+    ends = {_singular(split(part)[-1]) for part in (around or "").split(".")}
+    return any(_singular(split(owner)[-1]) in ends for owner in name.owners)
 
 
 def _word(name: str) -> re.Pattern[str]:
     """What finds a name, but not as a part of another one."""
-    return re.compile(rf"(?<!\w){re.escape(name)}(?!\w)")
+    name = re.escape(name)  # A pattern that begins with plain text is found much faster.
+    return re.compile(rf"{name}(?!\w)(?<!\w{name})")
 
 
-def _matching(lines: list[str], pattern: re.Pattern[str]) -> Iterator[int]:
-    """The numbers of the lines in which something is found."""
-    return (number for number, line in enumerate(lines, 1) if pattern.search(line))
+def _matches(text: str, pattern: re.Pattern[str]) -> Iterator[tuple[int, re.Match[str]]]:
+    """Where something is found, with the number of the line."""
+    number, counted = 1, 0
+    for match in pattern.finditer(text):
+        number += text.count("\n", counted, match.start())
+        counted = match.start()
+        yield number, match
 
 
 def _any_of(words: Iterable[str]) -> str:
