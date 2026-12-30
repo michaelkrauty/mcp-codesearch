@@ -51,12 +51,10 @@ def pending(store: Store) -> tuple[list[Task], list[int]]:
     known = store.known()
     tasks = []
     for path, entry in list_files(store.root).items():
-        old = known.pop(path, None)
-        if old is None:
-            tasks.append(Task(path, entry))
-        elif old.entry != entry or not entry.ctime:
-            tasks.append(Task(path, entry, old.id, old.digest))
-    return tasks, [old.id for old in known.values()]
+        _, file, *old, digest = known.pop(path, (path, None, 0, 0, None))
+        if old != [*entry] or not entry.ctime:
+            tasks.append(Task(path, entry, file, digest))
+    return tasks, [row[1] for row in known.values()]
 
 
 def update(store: Store, *, wait: float) -> Update:

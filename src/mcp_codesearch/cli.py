@@ -7,6 +7,7 @@ are on stdout too. What a command needs is loaded when it runs, so that all star
 from __future__ import annotations
 
 import argparse
+import gc
 import os
 import re
 import sys
@@ -259,6 +260,7 @@ def _mcp(args: argparse.Namespace) -> None:  # noqa: ARG001
     """Run the MCP server on stdin and stdout."""
     from mcp_codesearch.server import main as serve  # noqa: PLC0415
 
+    gc.enable()
     serve()
 
 
@@ -284,6 +286,19 @@ _COMMANDS = {
 # --------------------------------------------------------------------------- #
 # Entry point
 # --------------------------------------------------------------------------- #
+
+
+def run() -> NoReturn:
+    """Run the command line as a process of its own, which leaves it to the system to clean up.
+
+    To look for memory that can be freed, and to free all at the end, takes a fifth of the
+    time of a search.
+    """
+    gc.disable()
+    status = main()
+    sys.stdout.flush()
+    sys.stderr.flush()
+    os._exit(status)
 
 
 def main(argv: Sequence[str] | None = None) -> int:
@@ -357,4 +372,4 @@ def _fail(error: Exception, *, json_mode: bool) -> int:
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    run()

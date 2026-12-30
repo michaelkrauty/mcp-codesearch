@@ -110,7 +110,7 @@ def _git(directory: str, *args: str) -> list[str] | None:
         return None
     if done.returncode:
         return None
-    return [os.fsdecode(name) for name in done.stdout.split(b"\0") if name]
+    return os.fsdecode(done.stdout).split("\0")[:-1]
 
 
 def _git_files(directory: str) -> list[str] | None:

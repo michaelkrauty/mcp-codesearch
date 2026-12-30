@@ -30,7 +30,7 @@ dev = [
 ]
 
 [project.scripts]
-codesearch = "mcp_codesearch.cli:main"
+codesearch = "mcp_codesearch.cli:run"
 mcp-codesearch = "mcp_codesearch.__main__:main"
 
 [build-system]

@@ -93,14 +93,6 @@ class Content(NamedTuple):
     is_final: bool = True  # or the file could not be read, and has to be tried again
 
 
-class Known(NamedTuple):
-    """A file in the index."""
-
-    id: int
-    entry: Entry
-    digest: bytes | None
-
-
 class Store:
     """The index of one codebase, which is made if there is none, or if ``fresh`` asks for it."""
 
@@ -254,10 +246,10 @@ class Store:
         row = self.db.execute("SELECT value FROM meta WHERE key = 'made'").fetchone()
         return row[0] if row else None
 
-    def known(self) -> dict[str, Known]:
-        """The files in the index by path."""
+    def known(self) -> dict[str, tuple[str, int, int, int, bytes | None]]:
+        """The files in the index by path: this, the number, the entry and the digest."""
         rows = self.db.execute("SELECT path, id, ctime, size, digest FROM files")
-        return {row[0]: Known(row[1], Entry(row[2], row[3]), row[4]) for row in rows}
+        return {row[0]: row for row in rows}
 
     def has(self, path: str) -> bool:
         """Whether a file, or anything in a directory, is in the index."""

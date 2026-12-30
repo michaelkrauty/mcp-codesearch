@@ -175,14 +175,16 @@ class Engine:
         self._outlines: dict[int, list[_Symbol]] = {}
         rows = store.db.execute("SELECT id, path, language FROM files")
         self._files = {file: (path, language) for file, path, language in rows}
+        self._admitted: Collection[int] = self._files
         admits = path_filter(query, parts)
-        self._admitted = [
-            file
-            for file, (path, written_in) in self._files.items()
-            if (language is None or written_in == language)
-            and (changed is None or _is_changed(path, changed))
-            and (admits is None or admits(path))
-        ]
+        if language or changed is not None or admits:
+            self._admitted = [
+                file
+                for file, (path, written_in) in self._files.items()
+                if (not language or written_in == language)
+                and (changed is None or _is_changed(path, changed))
+                and (admits is None or admits(path))
+            ]
         # Tests that are next to the code, as is usual in Rust
         self._test_modules: defaultdict[int, list[tuple[int, int]]] = defaultdict(list)
         for file, start, end in store.db.execute(
