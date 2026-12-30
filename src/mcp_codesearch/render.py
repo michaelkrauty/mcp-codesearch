@@ -36,7 +36,14 @@ def printable(text: str) -> str:
 
 def as_json(result: Result) -> str:
     """One object with everything there is to know about a result."""
-    hits = [
+    value = {"results": _plain(result.hits), "truncated": result.more, "notes": result.notes}
+    if result.uses:
+        value |= {"uses": _plain(result.uses.hits), "more_uses": result.uses.more}
+    return dump(value)
+
+
+def _plain(hits: Sequence[Hit]) -> list[dict[str, Any]]:
+    return [
         {
             "file": hit.file,
             "path": hit.path,
@@ -48,32 +55,36 @@ def as_json(result: Result) -> str:
             "score": round(hit.score, 4),
             "content": hit.text,
         }
-        for hit in result.hits
+        for hit in hits
     ]
-    return dump({"results": hits, "truncated": result.more, "notes": result.notes})
 
 
 def dump(value: Any) -> str:
     return json.dumps(value, ensure_ascii=False, indent=1)
 
 
-def code(hits: Sequence[Hit], paint: Paint = plain) -> str:
-    """Show the code of the first hits, and where the others are."""
+def code(result: Result, paint: Paint = plain) -> str:
+    """Show the code of the first hits, where the others are, and what uses a definition."""
     blocks = []
     left = _MOST_LINES
-    for hit in hits:
-        lines = [_heading(hit, paint)]
-        text = hit.text.split("\n")
-        left = left - len(text) if len(text) <= left else 0
+    for hit in result.hits:
+        block = [_heading(hit, paint)]
+        left = left - len(hit.lines) if len(hit.lines) <= left else 0
         if left:
-            width = len(str(hit.first + len(text) - 1))
-            lines += [
+            width = len(str(hit.last))
+            block += [
                 f"{paint(str(number).rjust(width), NUMBER)}  {printable(line)}".rstrip()
-                for number, line in enumerate(text, hit.first)
+                for number, line in hit.lines
             ]
-            lines.append("")
-        blocks.append("\n".join(lines))
-    return "\n".join(blocks).rstrip("\n")
+            if hit.lines and hit.lines[-1][0] < hit.last:
+                block.append(f"{'':{width}}  ...")
+            block.append("")
+        blocks.append("\n".join(block))
+    text = "\n".join(blocks).rstrip("\n")
+    if result.uses:
+        heading = "used here and elsewhere:" if result.uses.more else "used here:"
+        text += f"\n\n{heading}\n{_lines(result.uses.hits, paint)}"
+    return text
 
 
 def _heading(hit: Hit, paint: Paint) -> str:
@@ -81,8 +92,12 @@ def _heading(hit: Hit, paint: Paint) -> str:
     return f"{where}  {hit.kind} {paint(printable(hit.name or ''), NAME)}" if hit.kind else where
 
 
-def lines(hits: Sequence[Hit], paint: Paint = plain) -> str:
+def lines(result: Result, paint: Paint = plain) -> str:
     """Show each hit in one line, with what it is a part of."""
+    return _lines(result.hits, paint)
+
+
+def _lines(hits: Sequence[Hit], paint: Paint) -> str:
     return "\n".join(
         f"{paint(printable(f'{relative(hit.file)}:{hit.first}'), PATH)}: "
         f"{printable(hit.text.strip())}" + (f"  [{printable(hit.name)}]" if hit.name else "")
@@ -90,9 +105,9 @@ def lines(hits: Sequence[Hit], paint: Paint = plain) -> str:
     )
 
 
-def files(hits: Sequence[Hit], paint: Paint = plain) -> str:
+def files(result: Result, paint: Paint = plain) -> str:
     """Show only which files the hits are in."""
-    return "\n".join(paint(printable(relative(hit.file)), PATH) for hit in hits)
+    return "\n".join(paint(printable(relative(hit.file)), PATH) for hit in result.hits)
 
 
 def relative(file: str) -> str:

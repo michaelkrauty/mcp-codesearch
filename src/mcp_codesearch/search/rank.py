@@ -25,8 +25,8 @@ _NAME_IN_TEXT = re.compile(r"\b(?:[A-Z][a-z]\w*[A-Z]\w*|[a-z]\w*[A-Z]\w+)\b")
 
 _TEST_WORDS = frozenset("spec specs test testing tests".split())
 _ASIDE = frozenset(
-    "_compat compat doc_src docs_src _example _examples example examples generated legacy "
-    "third-party third_party thirdparty vendor vendored".split()
+    "bench benches benchmark benchmarks _compat compat doc_src docs_src _example _examples "
+    "example examples generated legacy third-party third_party thirdparty vendor vendored".split()
 )
 _GENERATED = re.compile(r"(?:_pb2|\.(?:designer|g|gen|generated|pb))\.\w+$", re.IGNORECASE)
 _REEXPORTS = frozenset(("__init__.py", "package-info.java"))
@@ -43,12 +43,17 @@ class Candidate(NamedTuple):
     is_test: bool
 
 
+def is_name(query: str) -> bool:
+    """Whether a query is a name and nothing else, such as ``fooBar`` or ``Foo::bar``."""
+    return _NAME.fullmatch(query.strip()) is not None
+
+
 def names_in(query: str) -> tuple[list[str], float]:
     """The names of definitions that a query mentions, and how much that tells.
 
     A query can be a name and nothing else, or mention names that look like one.
     """
-    if _NAME.fullmatch(query.strip()):
+    if is_name(query):
         return [qualified(query)[1]], 1.0
     return list(dict.fromkeys(_NAME_IN_TEXT.findall(query))), 0.5
 
@@ -64,8 +69,7 @@ def order(
 
     ``definitions`` tells how much it counts that something defines what the query names.
     """
-    is_name = bool(_NAME.fullmatch(query.strip()))
-    share = 0.3 if is_name else 0.5
+    share = 0.3 if is_name(query) else 0.5
     scores: defaultdict[int, float] = defaultdict(float)
     for weight, ids in ((1 - share, by_words), (share, by_meaning)):
         for rank, chunk in enumerate(ids, 1):
@@ -83,7 +87,7 @@ def order(
             scores[max(chunks, key=scores.__getitem__)] += 0.3 * top * sums[file] / most
 
     top = max(scores.values(), default=1.0)
-    if not is_name:
+    if not is_name(query):
         wanted = [word for word in query_words(query) if len(word) > 2]
         for chunk in scores:
             scores[chunk] += top * _share_in_path(tuple(wanted), candidates[chunk].path)

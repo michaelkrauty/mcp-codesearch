@@ -9,13 +9,13 @@ from __future__ import annotations
 import logging
 import re
 from collections.abc import Collection, Container
-from functools import cache
+from functools import cache, cached_property
 from itertools import pairwise
 from typing import NamedTuple
 
-from tree_sitter import Language, Node, Parser, Query, QueryCursor, QueryError
+from tree_sitter import Language, Node, Parser, Point, Query, QueryCursor, QueryError
 
-from mcp_codesearch.index.languages import DEFINITIONS, PATTERNS
+from mcp_codesearch.index.languages import DEFINITIONS, PATTERNS, REQUIRE
 
 logger = logging.getLogger(__name__)
 
@@ -368,6 +368,57 @@ def _csharp_member(node: Node) -> str | None:
         name = node.child_by_field_name("name")
         return f"~{_text(name)}" if name else None
     return None
+
+
+# --------------------------------------------------------------------------- #
+# What is code and what is not
+# --------------------------------------------------------------------------- #
+
+_TEXT = re.compile(
+    r"comment|string|heredoc|haddock|jsx_text|marginalia|regex|quoted_(?:content|element)"
+    r"|str_(?:lit|text)|^(?:content|literal|pod)$",
+    re.IGNORECASE,
+)
+# Statements that make names known, but do nothing with them
+_IMPORT = re.compile(
+    r"import|^package|preproc_include|open_module|use_(?:declaration|statement)|using_d"
+    r"|extern_crate|export_(?:attribute|clause)|namespace_export|^(?:exports|header)$"
+    r"|^shorthand_property_identifier_pattern$"
+)
+_VARIABLES = ("lexical_declaration", "variable_declaration")
+
+
+class Code:
+    """The lines of a source file, which are parsed when it is first of use."""
+
+    def __init__(self, lines: list[str], grammar: str) -> None:
+        self._lines = lines
+        self._grammar = grammar
+
+    @cached_property
+    def _root(self) -> Node | None:
+        parser = _parser(self._grammar)
+        return parser.parse("\n".join(self._lines).encode()).root_node if parser else None
+
+    def is_at(self, number: int, column: int) -> bool:
+        """Whether there is code at a place in a line, and not a comment, text or an import."""
+        if self._root is None:
+            return True
+        place = Point(number - 1, len(self._lines[number - 1][:column].encode()))
+        cursor = self._root.walk()
+        kind = ""
+        while cursor.goto_first_child_for_point(place) is not None:
+            node = cursor.node
+            if node is None or node.start_point > place:  # The place is between two nodes.
+                break
+            if (
+                _IMPORT.search(node.type)
+                or (kind == "export_statement" and node.type == "identifier")
+                or (node.type in _VARIABLES and REQUIRE.match(_text(node)))
+            ):
+                return False
+            kind = node.type
+        return not _TEXT.search(kind)
 
 
 # --------------------------------------------------------------------------- #

@@ -42,6 +42,22 @@ def test_code_of_hits(run):
     )
 
 
+def test_a_definition_and_its_uses(run, code):
+    greet = (
+        "src/greeting.py:1-2  function greet\n1  def greet(name):\n2      print('hello', name)\n"
+    )
+    use = "src/greeting.py:6: greet('you')  [wave]\n"
+    assert run("fn:greet") == (0, f"{greet}\nused here:\n{use}", "")
+    assert run("fn:greet", "--files")[1] == "src/greeting.py\n"
+    code.write("long.py", "class Long:\n" + "    a = 1\n" * 120 + "    def b(self): greet(self)\n")
+    lines = run("class:Long")[1].splitlines()
+    assert lines[:2] == ["long.py:1-122  class Long", "  1  class Long:"]
+    assert lines[-3:] == [" 19      a = 1", " 20      a = 1", "122      def b(self): greet(self)"]
+    code.write("more.py", "".join(f"def f{i}(): greet(0)\n" for i in range(9)))
+    out = run("fn:greet")[1]
+    assert "\n\nused here and elsewhere:\nlong.py:122: def b(self): greet(self)  [Long.b]\n" in out
+
+
 def test_later_hits_are_only_listed(run, code):
     body = "    value = compute(value)\n" * 90
     for i in range(3):
@@ -91,6 +107,20 @@ def test_json(run, code):
         ],
         "truncated": False,
         "notes": [],
+        "uses": [
+            {
+                "file": f"{code.root}/src/greeting.py",
+                "path": "src/greeting.py",
+                "start_line": 6,
+                "end_line": 6,
+                "language": "python",
+                "kind": "function",
+                "name": "wave",
+                "score": 1.0,
+                "content": "    greet('you')",
+            }
+        ],
+        "more_uses": False,
     }
     status, out, err = run('"nowhere"', "--json", "-q")
     assert json.loads(out) == {"results": [], "truncated": False, "notes": ["nothing found"]}
@@ -237,7 +267,7 @@ def test_the_source_cannot_control_the_terminal(run, code):
 
 def test_color(run, monkeypatch):
     monkeypatch.setattr(sys.stdout, "isatty", lambda: True, raising=False)
-    assert run("greet")[1].startswith("\x1b[35msrc/greeting.py:1-6\x1b[0m  function \x1b[1mgreet")
+    assert run("greet")[1].startswith("\x1b[35msrc/greeting.py:1-2\x1b[0m  function \x1b[1mgreet")
     assert "\x1b" not in run("greet", "--no-color")[1]
     monkeypatch.setenv("NO_COLOR", "1")
     assert "\x1b" not in run("greet")[1]

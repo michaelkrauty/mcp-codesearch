@@ -347,6 +347,19 @@ def test_without_a_writable_cache(code, tmp_path, locks):
         cache.chmod(0o700)
 
 
+def test_an_index_that_is_replaced_during_a_search(code, monkeypatch):
+    code.write("a.py", FUNCTION.format("render_glyph"))
+
+    def replace(store: Store, **options: float) -> Update:
+        monkeypatch.setattr(ops, "update", update)
+        done = update(store, **options)
+        with Store(store.root, fresh=True):  # as another process could do at this point
+            return done
+
+    monkeypatch.setattr(ops, "update", replace)
+    assert code.find("glyph") == ["a.py:1"]
+
+
 def test_many_processes_at_once(code):
     for i in range(60):
         code.write(f"f{i}.py", FUNCTION.format(f"function_{i}") * 5)

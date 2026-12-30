@@ -1,5 +1,22 @@
 # Changelog
 
+## [4.1.0] - 2026-12-30
+
+### Added
+
+- A query that is only a name, such as `WorkerPool.reset`, shows the definitions with exactly this name, and then the first places that use them: one line for each function, without comments, strings and imports, and tests last. `fn:NAME` and `class:NAME` show these places too, if something has that name. With `--json`, they are in `uses`.
+- A plain word such as `reset` can be a name as well: up to three definitions with this name come first.
+- A class of more than 100 lines is shown by its beginning and the lines where its members begin.
+
+### Changed
+
+- Of several definitions with the same name, one in a file that is called like it comes first, and then the longest. Those in tests, examples and the like still come last, and those in benchmarks now do, too.
+
+### Fixed
+
+- `fn:NAME` failed with a `TypeError` if a function and a method on the same line had the same name.
+- A search could find nothing if another process ran `codesearch index --force` at the same moment.
+
 ## [4.0.0] - 2026-12-30
 
 codesearch no longer needs Qdrant, an embedding server or a GPU. It has a new engine: one SQLite file for each codebase, and a static embedding model that is part of the package. The first search in a codebase takes seconds instead of minutes to days, depending on the embedding server. Later ones take about 0.13 seconds of CPU time instead of 1.5, and do not wait for embeddings after edits. Results are better too: with the subjects of 376 commits in Rich and pytest as queries, the first changed file has a mean reciprocal rank of 0.64 and 0.77, compared to 0.58 and 0.74 with the old engine and a transformer model.
