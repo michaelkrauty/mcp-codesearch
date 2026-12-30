@@ -34,6 +34,7 @@ from mcp_codesearch.ops.models import ChangedSearchOpResult, IndexInfo, OpError,
 from mcp_codesearch.search import query as query_module
 from mcp_codesearch.services.indexing_service import (
     UPDATE_WAIT,
+    ConsistentReadSnapshot,
     IndexBusyError,
     IndexingStats,
     VocabularyRepairStats,
@@ -81,7 +82,7 @@ def _stats(**kwargs: object) -> IndexingStats:
 def _indexing(index_result: tuple = (0, 0, None)) -> MagicMock:
     @asynccontextmanager
     async def consistent_read(_collections=None, prepare=None):
-        yield SimpleNamespace(generation=0, prepared=prepare() if prepare else None)
+        yield ConsistentReadSnapshot(0, prepare() if prepare else None)
 
     svc = MagicMock()
     svc.consistent_read = consistent_read

@@ -12,7 +12,6 @@ import asyncio
 import json
 from collections.abc import Iterator
 from contextlib import asynccontextmanager, contextmanager
-from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
@@ -23,6 +22,7 @@ from mcp_codesearch import singletons
 from mcp_codesearch.ops.models import MultiSearchSection
 from mcp_codesearch.ops.search import _global_key, _SourcedResult
 from mcp_codesearch.search import query as query_module
+from mcp_codesearch.services.indexing_service import ConsistentReadSnapshot
 from mcp_codesearch.services.search_service import SearchResponse
 from mcp_codesearch.storage.qdrant import SearchResult
 from mcp_codesearch.tools.search import code_search
@@ -59,7 +59,7 @@ def _boundaries(
 
     @asynccontextmanager
     async def consistent_read(_collections=None, prepare=None):
-        yield SimpleNamespace(generation=0, prepared=prepare() if prepare else None)
+        yield ConsistentReadSnapshot(0, prepare() if prepare else None)
 
     async def index(path, **_options):
         if offline and offline in path:

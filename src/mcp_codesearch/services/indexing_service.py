@@ -160,10 +160,12 @@ class ConsistentReadSnapshot:
 
     __slots__ = ("generation", "prepared", "updating")
 
-    def __init__(self, generation: int, prepared: Any = None, updating: bool = False) -> None:
+    def __init__(
+        self, generation: int, prepared: Any = None, updating: frozenset[str] = frozenset()
+    ) -> None:
         self.generation = generation
         self.prepared = prepared
-        self.updating = updating  # another process has not finished updating the index
+        self.updating = updating  # collections that another process has not finished updating
 
 
 class PreparedFile(BaseModel):
@@ -518,7 +520,7 @@ class IndexingService:
             if not await self._storage.collection_exists(col_name):
                 return {
                     "indexed": False,
-                    "updating": snapshot.updating,
+                    "updating": bool(snapshot.updating),
                     "path": abs_path,
                     "embedding_identity": self._describe_identity(),
                     "message": (
@@ -534,7 +536,7 @@ class IndexingService:
 
             return {
                 "indexed": True,
-                "updating": snapshot.updating,
+                "updating": bool(snapshot.updating),
                 "path": abs_path,
                 "collection": col_name,
                 "embedding_identity": self._describe_identity(),
@@ -645,7 +647,8 @@ class IndexingService:
         the global lock instead, so that nothing is committed before it is over.
         """
         while True:
-            retry = updating = False
+            retry = False
+            updating: set[str] = set()
             generation = 0
             prepared: Any = None
             async with AsyncExitStack() as held:
@@ -654,7 +657,7 @@ class IndexingService:
                     try:
                         await held.enter_async_context(lock)
                     except IndexBusyError:
-                        updating = True
+                        updating.add(collection)
                 async with AsyncExitStack() as preparation:
                     await preparation.enter_async_context(self._consistency_lock(shared=True))
                     if await _run_sync(self._journal.list):
@@ -668,7 +671,7 @@ class IndexingService:
                         if updating:
                             held.push_async_exit(preparation.pop_all())
                 if not retry:
-                    yield ConsistentReadSnapshot(generation, prepared, updating)
+                    yield ConsistentReadSnapshot(generation, prepared, frozenset(updating))
                     return
             # A writer that died releases flock but leaves its intent. Repair it
             # under the exclusive lock, then retry the shared acquisition.

@@ -16,6 +16,7 @@ from vector_core import GlobalVocabulary
 from mcp_codesearch.indexer.journal import IndexIntentStore
 from mcp_codesearch.services import indexing_service as indexing_module
 from mcp_codesearch.services.indexing_service import (
+    ConsistentReadSnapshot,
     IndexBusyError,
     IndexingService,
     _canonical_qdrant_identity,
@@ -283,7 +284,7 @@ async def test_reader_goes_on_during_an_update_but_holds_off_its_commits(
 
     async with service._collection_lock("codesearch_live"):
         async with service.consistent_read(["codesearch_live"], prepare=lambda: 1) as snapshot:
-            assert (snapshot.updating, snapshot.prepared) == (True, 1)
+            assert (snapshot.updating, snapshot.prepared) == ({"codesearch_live"}, 1)
             committing = asyncio.create_task(commit())
             await asyncio.sleep(0.3)
             assert not committing.done()
@@ -385,10 +386,7 @@ async def test_search_cache_is_scoped_to_shared_index_generation(tmp_path) -> No
             assert collections
             self.inside = True
             try:
-                yield SimpleNamespace(
-                    generation=self.generation,
-                    prepared=prepare() if prepare else None,
-                )
+                yield ConsistentReadSnapshot(self.generation, prepare() if prepare else None)
             finally:
                 self.inside = False
 

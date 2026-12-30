@@ -126,7 +126,7 @@ async def run_find_similar(
     return SearchOpResult(
         path=scope.root,
         prefix=scope.prefix,
-        index=index,
+        index=index.as_read(bool(snapshot.updating)),
         results=results[:limit],
         truncated=len(results) > limit,
         warning=warning,
@@ -159,7 +159,7 @@ async def run_find_references(
     # (the definition, score 3.0) first: this search drops the definition to
     # surface usages, so a ranked pool of same-named definitions would crowd
     # out the content references it wants.
-    async with indexing.consistent_read([col_name]):
+    async with indexing.consistent_read([col_name]) as snapshot:
         tokens = await path_pushdown_tokens(storage, col_name, scope.prefix)
         in_scope = path_filter(ParsedQuery(text=""), scope.prefix)
         while True:
@@ -195,7 +195,7 @@ async def run_find_references(
     return ReferencesOpResult(
         path=scope.root,
         prefix=scope.prefix,
-        index=index,
+        index=index.as_read(bool(snapshot.updating)),
         results=results[:limit],
         truncated=len(results) > limit or len(candidates) >= pool,
         symbol=symbol,
