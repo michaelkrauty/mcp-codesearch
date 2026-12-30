@@ -29,6 +29,8 @@ logger = logging.getLogger(__name__)
 _SUFFIX = ".1.db"
 # Since SQLite 3.43, words can be deleted without a copy of the text that they are from.
 _CONTENT = "content='', contentless_delete=1," if sqlite3.sqlite_version_info >= (3, 43) else ""
+# How long the log of changes can be, in bytes, before they are moved to the index itself.
+_LONG_LOG = 4_000_000
 _WORDS = f"""USING fts5 (text, {_CONTENT} tokenize="porter unicode61 tokenchars '_'")"""
 _SCHEMA = f"""
 BEGIN;
@@ -117,9 +119,25 @@ class Store:
     def __enter__(self) -> Store:
         return self
 
-    def __exit__(self, *_: object) -> None:
+    def __exit__(self, error: object, *_: object) -> None:
+        if error is None:
+            self._shorten_log()
         self.db.close()
         self._lock.close()
+
+    def _shorten_log(self) -> None:
+        """Move the changes from the log to the index if there are many.
+
+        SQLite does that as well, but only the same process would start a new log with its
+        next change. Every other one has to read all of the log, and adds to it.
+        """
+        try:
+            size = os.path.getsize(f"{self.path}-wal")
+        except OSError:
+            return
+        if size > _LONG_LOG:
+            self.db.execute("PRAGMA busy_timeout = 0")  # If others are reading, it can wait.
+            self.db.execute("PRAGMA wal_checkpoint(TRUNCATE)")
 
     def _create(self, fresh: bool) -> None:
         """Start with an empty index, or that of another work tree of the repository."""
