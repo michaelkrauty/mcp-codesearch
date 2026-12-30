@@ -1,33 +1,26 @@
 ---
 name: codesearch
-description: Find code by behavior, locate similar snippets or symbol references, and search Git changes from the shell.
+description: Find code by what it does, by name or by exact text, find similar code, and list where a name is used, from the shell.
 ---
 
 # codesearch
 
-Search by behavior when you do not know where to look. For exact text or a small set of known files, start with `rg` or `grep`.
+Use it when you do not know which words are in the code, or to get to know a codebase. It answers in a fraction of a second and shows the code, so there is often no need to open the file. For a plain text or regular expression, `rg` is as good.
 
 ```sh
-codesearch retry with backoff -p repo-a -p repo-b --global
-codesearch error handling --since main --prefix src
-codesearch 'fn:Reset path:src'              # functions and methods under matching directories
-codesearch 'setup file:*.md'               # Markdown hits include their heading path
-codesearch 'fn:Reset class:WorkerPool'      # a method of a class
-codesearch '"exact phrase"'                 # single quotes for the shell; filters can follow the phrase
-codesearch similar -F src/retry.ts -l ts    # leaves out the file itself
-codesearch refs UserService
-codesearch index --dry-run --show-files
-codesearch collections cleanup
+codesearch how are failed requests retried        # quotes are not needed
+codesearch WorkerPool.reset                       # a name: its definition comes first
+codesearch 'fn:parse class:Config path:src'       # definitions by a part of their name
+codesearch '"exact phrase" -path:test'            # exact text; single quotes for the shell
+codesearch error handling --since main            # only files changed since a revision or date
+codesearch rate limit -p ../other-repo -p src     # other codebases, or a part of this one
+codesearch similar -F src/retry.py                # code like that of a file, or on stdin
+codesearch refs WorkerPool                        # each line with a name, and what it is in
 ```
 
-Query syntax: `fn:NAME`, `class:NAME`, `struct:NAME`, `path:PART`, `-path:PART`, `file:GLOB`, `scope:function`.
-
-- The first search builds the index, which can take minutes. Later ones update it.
-- If you plan to read the source, use `--files -n 3` for paths without previews. To see whole matching chunks instead of the first few lines, use `-f markdown` with a small `-n`.
-- `--prefix src` matches a directory prefix. `path:src` matches part of a directory name anywhere.
-- Without `-p`, uses the Git root, or the current directory outside Git. `-p subdir` reuses the index of an indexed parent.
-- `--since` takes a revision, `2026-12-01` or `3.days.ago`, and includes uncommitted and untracked files.
-- `--json` prints one object: `results`, `truncated` and `notes`, or `error`. Notes also go to stderr.
-- `codesearch -- status` searches for a command name as text.
-- Add `--apply` to apply cleanup, retirement, or vocabulary repairs.
-- Run `codesearch <cmd> --help` for options.
+- Filters: `fn:NAME`, `class:NAME`, `path:PART`, `-path:PART`, `file:GLOB`, `scope:test`, `scope:impl` (no tests).
+- The first hits come with their code, short functions as a whole, and the others only with their place. `-n 3` for less, `-n 30` for more, `--files` for paths only, `-l py` for a language.
+- Without `-p`, it searches the whole Git repository around the current directory.
+- The index updates itself. Only the first search in a large codebase takes some seconds.
+- With `--json`, a search prints one object with `results`, `truncated` and `notes`, or with `error`.
+- `codesearch -- status` searches for a word that is also a command.
