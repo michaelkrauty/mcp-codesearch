@@ -210,15 +210,20 @@ def _walk(root: str) -> Iterator[str]:
 # --------------------------------------------------------------------------- #
 
 
+def read_bytes(root: str, path: str) -> bytes:
+    """Everything in a file. Raises OSError if it cannot be read."""
+    # A file that has become a symlink since it was listed could lead anywhere.
+    descriptor = os.open(f"{root}/{path}", os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+    with os.fdopen(descriptor, "rb") as file:
+        return file.read()
+
+
 def read_source(root: str, path: str) -> str | None:
     """The text of a file, or the code of a notebook; None if there is none to index.
 
     Raises OSError if it cannot be read.
     """
-    # A file that has become a symlink since it was listed could lead anywhere.
-    descriptor = os.open(f"{root}/{path}", os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
-    with os.fdopen(descriptor, "rb") as file:
-        data = file.read()
+    data = read_bytes(root, path)
     if b"\0" in data[:8000]:
         return None
     # Bytes that are not UTF-8 are rare enough in source code to lose only themselves.

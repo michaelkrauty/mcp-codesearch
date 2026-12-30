@@ -14,7 +14,7 @@ from string import whitespace
 from typing import NamedTuple
 
 from mcp_codesearch.index import model
-from mcp_codesearch.index.files import read_source
+from mcp_codesearch.index.files import read_bytes, read_source
 from mcp_codesearch.index.languages import BARE_CALLS, DATA, PROSE, REQUIRE, grammar_of
 from mcp_codesearch.index.store import Store
 from mcp_codesearch.index.words import keywords, query_words, split, words
@@ -461,11 +461,10 @@ class Engine:
         among = self._among
         for phrase in phrases:
             found = set()
+            wanted = phrase.encode(errors="surrogatepass")
             for file in self._admitted:
-                text = self._text(file)
-                if phrase == phrase.lower():
-                    text = text.lower()
-                place = text.find(phrase)
+                content = self._content(file, phrase)
+                place = content.find(wanted)
                 if place < 0:
                     continue
                 rows = self._store.db.execute(
@@ -475,12 +474,28 @@ class Engine:
                 line = 1
                 counted = 0
                 while place >= 0 and pieces:
-                    line += text.count("\n", counted, place)
+                    line += content.count(b"\n", counted, place)
                     counted = place
                     found.add(pieces[max(bisect_right(pieces, (line, sys.maxsize)) - 1, 0)][1])
-                    place = text.find(phrase, place + 1)
+                    place = content.find(wanted, place + 1)
             among = found if among is None else found & among
         return among or set()
+
+    def _content(self, file: int, phrase: str) -> bytes:
+        """Where to look for a phrase in a file: in lower case, if the phrase is.
+
+        It takes much longer to decode a file, which only some have to be.
+        """
+        path, _ = self._files[file]
+        in_any_case = phrase == phrase.lower()
+        if path.endswith(".ipynb") or (in_any_case and not phrase.isascii()):
+            text = self._text(file)
+            return (text.lower() if in_any_case else text).encode()
+        try:
+            content = read_bytes(self._store.root, path)
+        except OSError:  # it has gone since the index was updated
+            return b""
+        return content.lower() if in_any_case else content
 
     def _ranked(
         self, text: str, among: Collection[int] | None, *, complete: bool = False
@@ -834,9 +849,11 @@ def _fits(match: re.Match[str], name: Name, language: str) -> bool | None:
     """
     text = match.string
     start, end = match.span()
-    line = text.rfind("\n", 0, start) + 1
+    since = max(start - 200, 0)
+    line = max(text.rfind("\n", since, start) + 1, since)
+    line_end = text.find("\n", end)
     is_call = (
-        _CALL.match(text[end : text.find("\n", end) + 1 or None]) is not None
+        _CALL.match(text, end, line_end if line_end >= 0 else len(text)) is not None
         or language in BARE_CALLS
         or _DECORATOR.search(text, line, start) is not None
     )
@@ -844,7 +861,7 @@ def _fits(match: re.Match[str], name: Name, language: str) -> bool | None:
         return False
     if not name.owners:
         return True
-    before = _BEFORE.search(text, max(start - 200, 0), start)
+    before = _BEFORE.search(text, since, start)
     if before and before[1] not in _SELF:
         return any(not _parts(owner).isdisjoint(_parts(before[1])) for owner in name.owners)
     if before is None and name.is_free:

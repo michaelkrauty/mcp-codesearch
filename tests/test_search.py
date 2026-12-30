@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import time
 
 import pytest
@@ -224,6 +225,21 @@ def test_phrases(project):
     assert project.find('"retry" -path:tests -path:docs') == ["src/client.py:1"]
     assert project.find('"**"') == project.find("**") == ["src/client.py:1"]
     assert project.find('"backoff.\\"\\"\\"\n    for"') == ["src/client.py:1"]
+
+
+def test_phrases_with_other_letters(code):
+    code.write("a.py", "print('Café')  # GRÜN\n")
+    code.write("b.py", b"print('gr\xfcn')\nprint('gr\xc3\xbcn')\n")
+    cell = {"cell_type": "code", "source": ["print('grün',\n", '      "blau")']}
+    code.write("c.ipynb", json.dumps({"cells": [cell], "nbformat": 4}))
+    for query, found in {
+        '"café"': ["a.py"],
+        '"Café"': ["a.py"],
+        '"GRÜN"': ["a.py"],
+        '"grün"': ["a.py", "b.py", "c.ipynb"],
+        '"print(\'grün\',\n      \\"blau\\")"': ["c.ipynb"],
+    }.items():
+        assert sorted(hit.path for hit in ops.search(query).hits) == found
 
 
 def test_a_phrase_in_other_text_comes_first(project):

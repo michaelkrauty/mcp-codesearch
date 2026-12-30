@@ -1,5 +1,12 @@
 # Changelog
 
+## [4.3.0] - 2026-12-30
+
+### Changed
+
+- A search needs about half of the CPU time, such as 0.07 instead of 0.13 seconds in a codebase of 1,800 files. It only loads the modules and the words of the model that it needs, and leaves it to the system to clean up behind it.
+- The uses of a name that occurs in many files are found up to five times as fast, and an exact phrase about twice as fast.
+
 ## [4.2.1] - 2026-12-30
 
 ### Fixed
