@@ -55,6 +55,7 @@ class SearchResponse:
     warning: str = ""  # why these are keyword matches only
     inferred_language: str | None = None  # language the query suggests, if unfiltered
     was_cached: bool = False
+    updating: bool = False  # another process had not finished updating the index
 
 
 class SearchService:
@@ -138,6 +139,7 @@ class SearchService:
                     snapshot.generation,
                 )
                 if cached is not None:
+                    cached.updating = bool(snapshot.updating)
                     return cached
 
         # Dense inference is independent of the mutable sparse vocabulary and
@@ -149,7 +151,7 @@ class SearchService:
             [col_name],
             prepare=lambda: prepare_sparse_query(query.query, self._global_vocab),
         ) as snapshot:
-            return await self._search_consistent(
+            response = await self._search_consistent(
                 query,
                 abs_path,
                 snapshot.generation,
@@ -157,6 +159,8 @@ class SearchService:
                 dense_preparation=dense_preparation,
                 sparse_preparation=snapshot.prepared,
             )
+            response.updating = bool(snapshot.updating)
+            return response
 
     def _cached_response(
         self,

@@ -1,16 +1,25 @@
 """Integration tests for indexing functionality with real Qdrant and embeddings."""
 
 import asyncio
+import json
 import subprocess
+from unittest.mock import AsyncMock
 
 import pytest
 
+from mcp_codesearch import singletons
+from mcp_codesearch.ops import search as search_ops
+from mcp_codesearch.ops import similar as similar_ops
+from mcp_codesearch.ops.models import IndexInfo
 from mcp_codesearch.server import (
     code_search,
+    find_references,
+    find_similar,
     index_codebase,
     index_status,
     manage_collections,
 )
+from mcp_codesearch.services import indexing_service
 from mcp_codesearch.storage.qdrant import QdrantStorage, collection_name
 
 from .conftest import error_contains, is_error_result, requires_full_stack, requires_qdrant
@@ -230,6 +239,74 @@ def main(): print("modified_marker_xyz")
 
         assert "+1 added, ~1 modified, -1 deleted" in result
         assert "added.py" in result and "utils.py" not in result
+
+    @requires_full_stack
+    async def test_searches_go_on_while_the_index_is_built(self, git_codebase, monkeypatch):
+        """A first index can take hours, which is too long to wait for."""
+        monkeypatch.setattr(indexing_service, "UPDATE_WAIT", 0.1)
+        monkeypatch.setattr(indexing_service, "INDEXING_BATCH_SIZE", 1)
+        embedder = await singletons.get_embedder()
+        embed_all, first_file_stored, go_on = embedder.embed_all, asyncio.Event(), asyncio.Event()
+        batches = 0
+
+        async def embed_and_wait(*args, **kwargs):
+            nonlocal batches
+            batches += 1
+            if batches == 2:
+                first_file_stored.set()
+                await go_on.wait()
+            return await embed_all(*args, **kwargs)
+
+        monkeypatch.setattr(embedder, "embed_all", embed_and_wait)
+        path = str(git_codebase)
+
+        async def search():
+            found = json.loads(await code_search(query="function", path=path, output_format="json"))
+            return {hit["path"] for hit in found["results"]}, " ".join(found["notes"])
+
+        build = asyncio.create_task(index_codebase(path=path))
+        try:
+            await asyncio.wait_for(first_file_stored.wait(), 60)
+            files, notes = await search()
+            assert len(files) == 1 and "another process is updating the index" in notes
+            status = await index_status(path=path)
+            assert "Indexed files: 1\n" in status and "  Added: 1\n" in status
+            assert "Another process is updating the index." in status
+        finally:
+            go_on.set()
+        assert "indexed 2 files" in await build
+        assert await search() == ({"src/main.py", "src/utils.py"}, "")
+
+    @requires_full_stack
+    @pytest.mark.parametrize(
+        "search",
+        [
+            lambda path: code_search("function", path=path),
+            lambda path: code_search("function", path=path, since="HEAD"),
+            lambda path: code_search("function", paths=[path]),
+            lambda path: code_search("function", paths=[path], global_ranking=True),
+            lambda path: find_similar("def helper(): return 42", path=path),
+            lambda path: find_references("helper", path=path, include_definition=True),
+        ],
+        ids=["one", "since", "several", "global", "similar", "references"],
+    )
+    async def test_an_update_that_begins_just_before_the_read_is_noted(
+        self, git_codebase, monkeypatch, search
+    ):
+        """The results can lack what the other process has not stored again yet."""
+        path = str(git_codebase)
+        with (git_codebase / "src" / "utils.py").open("a") as file:
+            file.write("\n\ndef added_since_the_last_commit():\n    return helper()\n")
+        await index_codebase(path=path)
+        for operations in (search_ops, similar_ops):
+            up_to_date = AsyncMock(return_value=IndexInfo())
+            monkeypatch.setattr(operations, "ensure_index", up_to_date)
+        indexing = await singletons.get_indexing_service()
+        async with indexing._collection_lock(collection_name(path)):
+            result = await search(path)
+        assert "another process is updating the index" in result and "utils.py" in result
+        result = await search(path)
+        assert "another process" not in result and "utils.py" in result
 
 
 class TestCleanupOrphans:

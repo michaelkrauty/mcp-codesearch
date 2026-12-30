@@ -42,7 +42,11 @@ from mcp_codesearch.ops.models import (
     ReferencesOpResult,
     SearchOpResult,
 )
-from mcp_codesearch.services.indexing_service import IndexingStats, VocabularyRepairStats
+from mcp_codesearch.services.indexing_service import (
+    IndexBusyError,
+    IndexingStats,
+    VocabularyRepairStats,
+)
 from mcp_codesearch.storage.qdrant import SearchResult
 
 STATS = IndexingStats(files_indexed=3, chunks_indexed=9, languages={"python": 3})
@@ -720,6 +724,9 @@ def test_status_json_and_explicit_path(monkeypatch, capsys):
     assert run.await_args.args == ("/p",)
     text = _run(capsys, "status", "-p", status["path"])[1]
     assert text.startswith("Not indexed: /p\nRun 'codesearch index' to index it.\n")
+    status["updating"] = True
+    text = _run(capsys, "status", "-p", status["path"])[1]
+    assert text.startswith("Not indexed: /p\nAnother process has just begun to index it.\n")
 
 
 def test_index_text_and_json(monkeypatch, capsys, tmp_path):
@@ -872,6 +879,7 @@ def test_vocab_json(monkeypatch, capsys):
         (EmbeddingRequestTooLargeError("rejected (413)"), 2, "invalid_input"),
         (EmbeddingServiceError("rejected"), 1, "embedding_service_error"),
         (QdrantConnectionError("refused"), 1, "qdrant_error"),
+        (IndexBusyError("another process is updating this index"), 1, "conflict"),
         (RuntimeError("kaput"), 1, "internal_error"),
     ],
 )

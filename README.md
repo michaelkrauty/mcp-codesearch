@@ -331,6 +331,10 @@ Fast incremental updates:
 
 Avoids full re-embedding on every search.
 
+A first index of a large codebase can take hours. While another process works on
+it, a search waits a few seconds, then uses what is stored so far, with a note that
+the results can be incomplete. `codesearch status` shows the progress.
+
 Files that cannot be read for the moment, such as those on a network share that is
 offline, stay in the index as they were, and a warning names them.
 

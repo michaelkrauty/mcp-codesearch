@@ -32,7 +32,13 @@ from mcp_codesearch.ops._common import (
 )
 from mcp_codesearch.ops.models import ChangedSearchOpResult, IndexInfo, OpError, Scope
 from mcp_codesearch.search import query as query_module
-from mcp_codesearch.services.indexing_service import IndexingStats, VocabularyRepairStats
+from mcp_codesearch.services.indexing_service import (
+    UPDATE_WAIT,
+    ConsistentReadSnapshot,
+    IndexBusyError,
+    IndexingStats,
+    VocabularyRepairStats,
+)
 from mcp_codesearch.services.search_service import SearchQuery, SearchResponse, SearchService
 from mcp_codesearch.settings import settings
 from mcp_codesearch.storage.qdrant import (
@@ -76,7 +82,7 @@ def _stats(**kwargs: object) -> IndexingStats:
 def _indexing(index_result: tuple = (0, 0, None)) -> MagicMock:
     @asynccontextmanager
     async def consistent_read(_collections=None, prepare=None):
-        yield SimpleNamespace(generation=0, prepared=prepare() if prepare else None)
+        yield ConsistentReadSnapshot(0, prepare() if prepare else None)
 
     svc = MagicMock()
     svc.consistent_read = consistent_read
@@ -170,9 +176,33 @@ async def test_only_a_search_gives_up_early_on_the_embedding_service(tmp_path, m
     monkeypatch.setattr(type(settings), "embedding_query_retry_timeout_seconds", 5.0, raising=False)
     indexing = _indexing()
     await ops_indexing.ensure_index(str(tmp_path), _deps(indexing=indexing))
-    assert indexing.index.await_args.kwargs == {"retry_timeout": 5.0}
+    assert indexing.index.await_args.kwargs["retry_timeout"] == 5.0
     await ops_indexing.run_index(str(tmp_path), deps=_deps(indexing=indexing))
     assert "retry_timeout" not in indexing.index.await_args.kwargs
+
+
+async def test_search_uses_an_index_that_another_process_is_updating(tmp_path):
+    indexing, storage = _indexing(), _storage()
+    indexing.index.side_effect = IndexBusyError("busy")
+    storage.collection_exists = AsyncMock(return_value=True)
+    deps = _deps(indexing=indexing, storage=storage)
+    info = await ops_indexing.ensure_index(str(tmp_path), deps)
+    assert indexing.index.await_args.kwargs["lock_timeout"] == UPDATE_WAIT
+    assert not info.changed and info.note.startswith("another process is updating the index")
+
+    storage.collection_exists.return_value = False
+    with pytest.raises(OpError, match="has just begun to index") as exc:
+        await ops_indexing.ensure_index(str(tmp_path), deps)
+    assert exc.value.code == "conflict"
+
+
+async def test_index_command_says_that_it_waits_for_another_process(tmp_path, caplog):
+    indexing = _indexing()
+    indexing.index.side_effect = [IndexBusyError("busy"), (2, 5, _stats())]
+    result = await ops_indexing.run_index(str(tmp_path), deps=_deps(indexing=indexing))
+    assert result.files_indexed == 2
+    assert f"Another process is updating the index of {tmp_path}. Waiting for it." in caplog.text
+    assert "lock_timeout" not in indexing.index.await_args.kwargs
 
 
 async def test_backend_failures_reach_the_frontend_unchanged(tmp_path):
@@ -191,14 +221,14 @@ async def test_run_index_incremental_and_force(tmp_path):
         str(tmp_path), deps=_deps(indexing=indexing, search=search)
     )
     assert (result.force, result.files_indexed) == (False, 0)
-    indexing.index.assert_awaited_once_with(str(tmp_path), force=False)
+    indexing.index.assert_awaited_once_with(str(tmp_path), force=False, lock_timeout=UPDATE_WAIT)
     search.invalidate_cache.assert_not_called()
 
     indexing.index = AsyncMock(return_value=(2, 5, _stats()))
     result = await ops_indexing.run_index(
         str(tmp_path), force=True, deps=_deps(indexing=indexing, search=search)
     )
-    indexing.index.assert_awaited_once_with(str(tmp_path), force=True)
+    indexing.index.assert_awaited_once_with(str(tmp_path), force=True, lock_timeout=UPDATE_WAIT)
     search.invalidate_cache.assert_called_once_with(str(tmp_path))
     assert (result.force, result.files_indexed, result.chunks_indexed) == (True, 2, 5)
 

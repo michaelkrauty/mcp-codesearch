@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, Literal
 
 if TYPE_CHECKING:
@@ -54,6 +54,7 @@ class IndexInfo:
     files_indexed: int = 0
     chunks_indexed: int = 0
     stats: IndexingStats | None = None
+    updating: bool = False  # another process had not finished updating the index
 
     @property
     def changed(self) -> bool:
@@ -61,9 +62,18 @@ class IndexInfo:
         deleted = getattr(self.stats, "files_deleted", 0) if self.stats else 0
         return self.files_indexed > 0 or deleted > 0
 
+    def as_read(self, updating: bool) -> IndexInfo:
+        """Add whether another process was updating the index when it was read."""
+        return replace(self, updating=self.updating or updating)
+
     @property
     def note(self) -> str:
         """One-line summary of the indexing activity, or ``""`` when nothing changed."""
+        if self.updating:
+            return (
+                "another process is updating the index, so the results can be incomplete "
+                "or out of date"
+            )
         stats = self.stats
         if stats is None or not self.changed:
             return ""

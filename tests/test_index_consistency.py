@@ -16,6 +16,8 @@ from vector_core import GlobalVocabulary
 from mcp_codesearch.indexer.journal import IndexIntentStore
 from mcp_codesearch.services import indexing_service as indexing_module
 from mcp_codesearch.services.indexing_service import (
+    ConsistentReadSnapshot,
+    IndexBusyError,
     IndexingService,
     _canonical_qdrant_identity,
 )
@@ -269,6 +271,45 @@ async def test_global_lock_is_released_before_remote_read_body(tmp_path, monkeyp
     assert events[-1] == ("exit", "codesearch_test", True)
 
 
+async def test_reader_goes_on_during_an_update_but_holds_off_its_commits(
+    tmp_path, monkeypatch
+) -> None:
+    """An update has the collection lock throughout, which can take hours."""
+    monkeypatch.setattr(indexing_module, "READ_WAIT", 0.01)
+    service, _journal = _service(tmp_path)
+
+    async def commit() -> None:
+        async with service._consistency_lock(shared=False):
+            pass
+
+    async with service._collection_lock("codesearch_live"):
+        async with service.consistent_read(["codesearch_live"], prepare=lambda: 1) as snapshot:
+            assert (snapshot.updating, snapshot.prepared) == ({"codesearch_live"}, 1)
+            committing = asyncio.create_task(commit())
+            await asyncio.sleep(0.3)
+            assert not committing.done()
+        await asyncio.wait_for(committing, 30)
+
+    async with service.consistent_read(["codesearch_live"]) as snapshot:
+        assert not snapshot.updating
+        await asyncio.wait_for(commit(), 30)
+
+
+async def test_an_index_in_use_is_told_from_other_timeouts(tmp_path, monkeypatch) -> None:
+    monkeypatch.setattr(indexing_module, "UPDATE_WAIT", 0.01)
+    service, _journal = _service(tmp_path)
+    service._storage.collection_exists = AsyncMock(side_effect=TimeoutError("slow backend"))
+
+    async with service._collection_lock(collection_name(str(tmp_path))):
+        with pytest.raises(IndexBusyError, match="another process is updating this index"):
+            await service.index(str(tmp_path), lock_timeout=0.01)
+        with pytest.raises(IndexBusyError):
+            await service.delete(str(tmp_path))
+    with pytest.raises(TimeoutError, match="slow backend") as error:
+        await service.index(str(tmp_path), lock_timeout=0.01)
+    assert not isinstance(error.value, IndexBusyError)
+
+
 async def test_recovery_ignores_live_intent_that_clears_while_waiting(
     tmp_path, monkeypatch
 ) -> None:
@@ -345,10 +386,7 @@ async def test_search_cache_is_scoped_to_shared_index_generation(tmp_path) -> No
             assert collections
             self.inside = True
             try:
-                yield SimpleNamespace(
-                    generation=self.generation,
-                    prepared=prepare() if prepare else None,
-                )
+                yield ConsistentReadSnapshot(self.generation, prepare() if prepare else None)
             finally:
                 self.inside = False
 

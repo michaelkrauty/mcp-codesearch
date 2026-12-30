@@ -105,7 +105,7 @@ async def run_code_search(
     return SearchOpResult(
         path=scope.root,
         prefix=scope.prefix,
-        index=index,
+        index=index.as_read(response.updating),
         results=response.results,
         truncated=response.truncated,
         warning=response.warning,
@@ -209,6 +209,7 @@ async def _search_grouped(
         except Exception as e:
             section.error = _section_error(source, e)
         else:
+            section.index = section.index.as_read(response.updating)
             section.results = response.results
             section.truncated = response.truncated
             section.warning = response.warning
@@ -296,6 +297,9 @@ async def _search_globally(
         prepare=lambda: search_query.prepare_sparse_query(query, global_vocab),
     ) as snapshot:
         await asyncio.gather(*(search_one(section, snapshot.prepared) for section in searchable))
+    for section in searchable:
+        updating = storage.collection_name(section.path) in snapshot.updating
+        section.index = section.index.as_read(updating)
 
     fused = reciprocal_rank_fusion(
         [[_SourcedResult(s, r) for r in s.results] for s in sections if s.results],
@@ -387,6 +391,7 @@ async def run_search_changed(
             dense_preparation=dense,
             sparse_preparation=snapshot.prepared,
         )
+    result.index = result.index.as_read(bool(snapshot.updating))
 
     # Under pushdown this intersection is a safety net; in the large-change-set
     # fallback it is the actual filter.

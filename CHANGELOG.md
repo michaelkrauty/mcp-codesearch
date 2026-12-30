@@ -1,5 +1,14 @@
 # Changelog
 
+## [3.2.2] - 2026-12-29
+
+This release uses vector-core 2.0.3. Existing indexes need no rebuild.
+
+### Fixed
+
+- Searches work while another process builds or updates the index, which can take hours for a large codebase. After a few seconds they use what is stored so far and say that the results can be incomplete. `codesearch status` then shows the progress, with `"updating": true` in JSON. All of them used to wait silently for up to an hour and then fail.
+- `codesearch index` says when it waits for another process. Deleting an index that is being updated fails after a few seconds instead of an hour.
+
 ## [3.2.1] - 2026-12-26
 
 This release uses vector-core 2.0.3. Existing indexes need no rebuild.

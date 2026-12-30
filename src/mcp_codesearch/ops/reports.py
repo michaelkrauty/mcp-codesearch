@@ -83,8 +83,11 @@ def format_status(status: dict[str, Any], not_indexed_hint: str) -> str:
         f"  Fingerprint: {identity['fingerprint']}",
         f"  Document fingerprint: {identity['document_fingerprint']}",
     ]
+    updating = status.get("updating")
     if not status.get("indexed"):
-        return "\n".join([f"Not indexed: {status['path']}", not_indexed_hint, *identity_lines])
+        hint = "Another process has just begun to index it." if updating else not_indexed_hint
+        return "\n".join([f"Not indexed: {status['path']}", hint, *identity_lines])
+    so_far = ["Another process is updating the index. This is its state so far."]
     pending = status["pending_changes"]
     vocab = status["vocabulary"]
     return "\n".join(
@@ -93,6 +96,7 @@ def format_status(status: dict[str, Any], not_indexed_hint: str) -> str:
             f"Collection: {status['collection']}",
             f"Indexed files: {status['files_indexed']}",
             f"Last updated: {status['last_updated']}",
+            *(so_far if updating else []),
             "",
             "Pending changes:",
             f"  Added: {pending['added']}",
