@@ -7,7 +7,7 @@ import re
 import sys
 from bisect import bisect_right
 from collections import defaultdict, deque
-from collections.abc import Collection, Iterable, Iterator
+from collections.abc import Collection, Iterable, Iterator, Sequence
 from itertools import chain
 from string import whitespace
 from typing import NamedTuple
@@ -242,7 +242,6 @@ class Engine:
         wanted = {*query_words(text)}
         any_word = _any_of(wanted)
         patterns = [_pattern(phrase) for phrase in query.phrases]
-        focus = patterns[0] if patterns else None
 
         def fits(file: int, first: int, last: int, score: float) -> bool:
             """Whether lines have what their score says: the phrases, or a word of the text."""
@@ -269,11 +268,12 @@ class Engine:
                 if part:  # Most of a function is hard to understand without the rest.
                     start, end = min(first, part.first), max(last, part.last)
                     if end - start < min(most or _SHORT, _SHORT):
-                        tests = () if piece.is_test else self._test_modules[piece.file]
-                        around = self._new(piece.file, start, end, tests)
+                        tests = [] if piece.is_test else self._test_modules[piece.file]
+                        beside = [test for test in tests if test[1] < first or last < test[0]]
+                        around = self._new(piece.file, start, end, beside)
                         place = next(lines for lines in around if lines[0] <= first <= lines[1])
                 self._shown[piece.file].append(place)
-                return self._hit(piece.file, *place, part, score, focus)
+                return self._hit(piece.file, *place, part, score, patterns)
             return None
 
         with_more = self._with_more
@@ -354,9 +354,8 @@ class Engine:
             self.is_exact = True
             exact = [symbol for score, symbol in scored if score == best]
             self._define(".".join(filter(None, [self._query.type, name])), exact)
-        focus = patterns[0] if patterns else None
         for score, symbol in sorted(scored, key=lambda item: item[0], reverse=True):
-            yield self._hit(symbol.file, symbol.first, symbol.last, symbol, score, focus)
+            yield self._hit(symbol.file, symbol.first, symbol.last, symbol, score, patterns)
 
     def _named(self) -> Iterator[tuple[_Symbol, float]]:
         """The definitions whose names contain the wanted one, and how close they are.
@@ -576,13 +575,13 @@ class Engine:
                 if symbol.name == name and (line := self._line_of(symbol)):
                     definitions[file].add(line)
                     if not owner or _is_in(symbol.parent, owner):
-                        yield self._hit(file, line, line, symbol, 1.0, pattern)
+                        yield self._hit(file, line, line, symbol, 1.0, [pattern])
         for file in files:
             numbers = _matching(self._text_lines(file), pattern)
             for number, around in self._around(file, numbers):
                 if number not in definitions[file]:
                     innermost = around[-1] if around else None
-                    yield self._hit(file, number, number, innermost, 1.0, pattern)
+                    yield self._hit(file, number, number, innermost, 1.0, [pattern])
 
     def uses(self) -> Iterator[Hit]:
         """Find where the code uses what the query names, if that is defined.
@@ -605,7 +604,7 @@ class Engine:
                     continue
                 score = 0.3 if in_test else 1.0 if self._defined.isdisjoint(around) else 0.9
                 symbol = around[-1] if around else None
-                hit = self._hit(file, number, number, symbol, score, pattern)
+                hit = self._hit(file, number, number, symbol, score, [pattern])
                 if score < 1 and not only_tests:
                     later.append(hit)
                 else:
@@ -770,7 +769,7 @@ class Engine:
         end: int,
         symbol: _Symbol | None,
         score: float,
-        focus: re.Pattern[str] | None = None,
+        focus: Sequence[re.Pattern[str]] = (),
     ) -> Hit:
         """Show some lines. ``focus`` is what has to be seen of many, and of a long one."""
         path, language = self._files[file]
@@ -790,9 +789,12 @@ class Engine:
                 named = (self._line_of(member) or member.own for member in members)
                 numbers = sorted({*range(max(start, symbol.own - _HEAD), head), *named})
             numbers = numbers[:_MOST_LINES]
-            found = [i for i, n in enumerate(every) if focus and focus.search(text[n - 1])]
-            if found and all(every[i] not in numbers for i in found):
-                around = every[max(0, found[0] - _HEAD) : found[0] + _HEAD]
+            source = "\n".join(text[start - 1 : end])
+            matches = [match for pattern in focus if (match := pattern.search(source))]
+            found = {start + source.count("\n", 0, match.start()) for match in matches}
+            if not found <= {*numbers}:
+                beside = _HEAD // len(found)
+                around = {n for n in every if any(abs(n - line) <= beside for line in found)}
                 numbers = sorted({*numbers[: _MOST_LINES - len(around)], *around})
         lines = [(n, _clip(text[n - 1], focus)) for n in numbers if n <= len(text)]
         kind, name = (symbol.kind, symbol.title) if symbol else (None, None)
@@ -856,11 +858,11 @@ def _pattern(phrase: str) -> re.Pattern[str]:
     return re.compile(re.escape(phrase), re.IGNORECASE if phrase == phrase.lower() else 0)
 
 
-def _clip(line: str, focus: re.Pattern[str] | None) -> str:
+def _clip(line: str, focus: Iterable[re.Pattern[str]]) -> str:
     line = line.rstrip()
     if len(line) <= _MOST_CHARACTERS:
         return line
-    match = focus.search(line) if focus else None
+    match = next(filter(None, (pattern.search(line) for pattern in focus)), None)
     start = max(0, match.start() - _MOST_CHARACTERS // 2) if match else 0
     return f"{'...' if start else ''}{line[start : start + _MOST_CHARACTERS]}..."
 

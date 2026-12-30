@@ -917,15 +917,22 @@ def test_tests_are_not_shown_with_the_code_beside_them(code):
     code.write("src/port.rs", f"mod upload {{\n    fn run() {{\n{lines}    }}\n{tests}}}\n")
     for query in ("measure upload", "measure upload scope:impl"):
         assert shown(query)[0] == (1, 28, "upload")
+    code.write("src/port.rs", "mod tests {}\nfn run() {}\n")  # too short for two pieces
+    assert shown('"run"') == [(1, 2, "run")]
 
 
-def test_a_phrase_is_seen_in_a_long_hit(code):
+def test_phrases_are_seen_in_a_long_hit(code):
     steps = "    a=1\n" * 150
     code.write("a.py", f"def run():\n{steps}    needle()\n{steps}")
     code.write(
         "b.py", f"class Run:\n    def start(self):\n{steps}    needle()\n    def stop(self): 1\n"
     )
-    for query in ('"needle"', 'fn:run "needle"', 'class:run "needle"'):
+    for query in (
+        '"needle"',
+        'fn:run "a=1" "needle"',
+        'fn:run "a=1\n    needle"',
+        'class:run "needle"',
+    ):
         for hit in ops.search(query).hits:
             assert "\n    needle()" in hit.text and len(hit.lines) <= 100
     assert "def stop" in hit.text
