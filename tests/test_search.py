@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import time
+
 import pytest
 
 from mcp_codesearch import ops
@@ -834,6 +836,46 @@ def test_the_best_files_are_shown_with_all_that_fits(code):
     assert {part.name for part in (second, *second.more)} == {"upload", "retry"}
     assert all(not hit.more for hit in ops.search("retry upload", per_file=True).hits)
     assert not ops.search('"upload"').hits[0].more  # Every place counts there.
+
+
+def retrying(name: str, count: int) -> str:
+    return f"def {name}(part):\n" + "    total += upload(part, 13)  # retry the upload\n" * count
+
+
+def shown(query: str, **options: object) -> list[tuple[int, int, str | None]]:
+    """The first and the last line of all places in the output, and their names."""
+    hits = ops.search(query, **options).hits  # type: ignore[arg-type]
+    return [(part.first, part.last, part.name) for hit in hits for part in (hit, *hit.more)]
+
+
+def test_every_line_is_shown_only_once(code):
+    code.write("a.py", "".join(retrying(f"retry_upload_{i}", 27) for i in range(4)))
+    numbers = [n for start, end, _ in shown("retry upload") for n in range(start, end + 1)]
+    assert sorted(numbers) == [*range(1, 113)]
+
+
+def test_the_best_hit_stays_the_first(code):
+    code.write("a.py", retrying("retry_upload", 21) + retrying("retry_second", 21))
+    (hit,) = ops.search('retry "retry_second"', limit=1).hits
+    assert hit.name == "retry_second" and hit.score > 1
+    assert [part.name for part in hit.more] == ["retry_upload"]
+
+
+def test_the_rest_of_a_piece_is_not_lost(code):
+    after = '\n\ndef after():\n    print("retry the other request")\n'
+    code.write("a.py", retrying("retry", 21) + after)
+    for query in ("retry", '"retry"', '"retry" upload'):
+        assert [part[1] for part in shown(query)] == [22, 26]
+    code.write("a.py", retrying("retry", 21) + "\n\ndef after():\n    pass\n")
+    assert [part[1] for part in shown("retry")] == [22]
+
+
+def test_many_matches_in_one_file_take_no_longer(code):
+    code.write("a.py", "".join(retrying(f"retry_upload_{i}", 8) for i in range(1000)))
+    code.find("retry")
+    start = time.process_time()
+    assert len(ops.search('"retry" upload', limit=1).hits[0].more) == 10
+    assert time.process_time() - start < 1
 
 
 def test_tests_are_not_shown_with_the_code_beside_them(code):

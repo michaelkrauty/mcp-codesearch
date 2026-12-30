@@ -71,8 +71,9 @@ def code(result: Result, paint: Paint = plain) -> str:
     left = _MOST_LINES
     for hit in chain.from_iterable((hit, *hit.more) for hit in result.hits):
         block = [_heading(hit, paint)]
-        left = left - len(hit.lines) if len(hit.lines) <= left else 0
-        if left:
+        fits = len(hit.lines) <= left
+        left = left - len(hit.lines) if fits else 0
+        if fits:
             width = len(str(hit.last))
             block += [
                 f"{paint(str(number).rjust(width), NUMBER)}  {printable(line)}".rstrip()

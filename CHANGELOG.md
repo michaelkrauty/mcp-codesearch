@@ -4,7 +4,12 @@
 
 ### Changed
 
-- The answer to a question is in the output more often, so that no file has to be opened. Of the files with the best two hits, all that fits the query is now shown, up to 100 and 40 lines, instead of only the best piece, and the output has up to 200 lines of code instead of 150. With 106 questions about 12 projects, the lines with the answer were shown in 72 cases instead of 51. With `--json`, these places are in `more_in_file` of a result.
+- The answer to a question is in the output more often, so that no file has to be opened. The best two hits now bring what else fits the query in their files, as long as that is no more than 100 and 40 lines together, and the output has up to 200 lines of code instead of 150. With 106 questions about 12 projects, the lines with the answer were shown in 73 cases instead of 51. With `--json`, these places are in `more_in_file` of a result.
+
+### Fixed
+
+- Matches directly after a function that was already shown could be missing from the results.
+- A hit that filled the output to the last line was not shown.
 
 ## [4.1.0] - 2026-12-30
 

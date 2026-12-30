@@ -67,6 +67,9 @@ def test_later_hits_are_only_listed(run, code):
     assert lines[0] == "f0.py:1-91  function long_0"
     assert lines[92:94] == ["", "f1.py:1-91  function long_1"]
     assert lines[185:] == ["", "f2.py:1-91  function long_2", "f3.py:1-91  function long_3"]
+    for i in range(3):
+        code.write(f"f{i}.py", f"def long_{i}(value):\n{body}" + "    pass\n" * 9)
+    assert run("fn:long")[1].count("  pass\n") == 18  # Two times 100 lines fit.
 
 
 def test_lines_with_a_name(run):
