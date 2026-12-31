@@ -8,12 +8,13 @@ import sys
 from bisect import bisect_right
 from collections import defaultdict, deque
 from collections.abc import Collection, Iterable, Iterator, Sequence
+from functools import lru_cache
 from itertools import chain
 from string import whitespace
 from typing import NamedTuple
 
 from mcp_codesearch.index import model
-from mcp_codesearch.index.files import read_source
+from mcp_codesearch.index.files import read_bytes, read_source
 from mcp_codesearch.index.languages import BARE_CALLS, DATA, PROSE, REQUIRE, grammar_of
 from mcp_codesearch.index.store import Store
 from mcp_codesearch.index.words import keywords, query_words, split, words
@@ -44,10 +45,12 @@ _EXACT = 0.95
 _FEW = 3
 # What a name belongs to where it is used, such as ``pool`` in ``self.pool[0].name``.
 _BEFORE = re.compile(
-    r"(\w+)(?:\([^()]*\)|\[[^\[\]]*\]|(?:::)?<[^<>]*>)*(?:\.prototype)?"
+    r"(?<!\w)(\w++)(?:\([^()]*\)|\[[^\[\]]*\]|(?:::)?<[^<>]*>)*(?:\.prototype)?"
     r"[?!&]*\s*(?:(?:\.|::|->)\s*|:)[#$]?\Z"
 )
-_CALL = re.compile(r"(?:!|\?\.)?\s*\(|(?:::)?<(?:[^<>()]|<[^<>()]*>)*>\s*\(")
+_CALL = re.compile(  # in the same line
+    r"(?:!|\?\.)?[^\S\n]*\(|(?:::)?<(?:[^<>()\n]|<[^<>()\n]*>)*>[^\S\n]*\("
+)
 _DECORATOR = re.compile(r"@[\w.]*\Z")
 _ANNOTATIONS = re.compile(r"\s*(?:@[\w.]+(?:\([^()]*\))?\s*|\[[^\[\]]*\]\s*)+")
 # What stands for the object or the type itself in a method.
@@ -169,18 +172,21 @@ class Engine:
         self.name = name
         self._defined: frozenset[_Symbol] = frozenset()
         self._shown: defaultdict[int, list[tuple[int, int]]] = defaultdict(list)
+        self._texts: dict[int, str] = {}
         self._lines: dict[int, list[str]] = {}
         self._outlines: dict[int, list[_Symbol]] = {}
         rows = store.db.execute("SELECT id, path, language FROM files")
         self._files = {file: (path, language) for file, path, language in rows}
+        self._admitted: Collection[int] = self._files
         admits = path_filter(query, parts)
-        self._admitted = [
-            file
-            for file, (path, written_in) in self._files.items()
-            if (language is None or written_in == language)
-            and (changed is None or _is_changed(path, changed))
-            and (admits is None or admits(path))
-        ]
+        if language or changed is not None or admits:
+            self._admitted = [
+                file
+                for file, (path, written_in) in self._files.items()
+                if (not language or written_in == language)
+                and (changed is None or _is_changed(path, changed))
+                and (admits is None or admits(path))
+            ]
         # Tests that are next to the code, as is usual in Rust
         self._test_modules: defaultdict[int, list[tuple[int, int]]] = defaultdict(list)
         for file, start, end in store.db.execute(
@@ -457,11 +463,10 @@ class Engine:
         among = self._among
         for phrase in phrases:
             found = set()
+            wanted = phrase.encode(errors="surrogatepass")
             for file in self._admitted:
-                text = self._text(file)
-                if phrase == phrase.lower():
-                    text = text.lower()
-                place = text.find(phrase)
+                content = self._content(file, phrase)
+                place = content.find(wanted)
                 if place < 0:
                     continue
                 rows = self._store.db.execute(
@@ -471,12 +476,34 @@ class Engine:
                 line = 1
                 counted = 0
                 while place >= 0 and pieces:
-                    line += text.count("\n", counted, place)
+                    line += content.count(b"\n", counted, place)
                     counted = place
                     found.add(pieces[max(bisect_right(pieces, (line, sys.maxsize)) - 1, 0)][1])
-                    place = text.find(phrase, place + 1)
+                    place = content.find(wanted, place + 1)
             among = found if among is None else found & among
         return among or set()
+
+    def _content(self, file: int, phrase: str) -> bytes:
+        """Where to look for a phrase in a file: in lower case, if the phrase is.
+
+        It takes much longer to decode a file, which only some have to be.
+        """
+        path, _ = self._files[file]
+        in_any_case = phrase == phrase.lower()
+        if path.endswith(".ipynb") or (in_any_case and not phrase.isascii()):
+            text = self._text(file)
+            return (text.lower() if in_any_case else text).encode()
+        try:
+            content = read_bytes(self._store.root, path)
+        except OSError:  # it has gone since the index was updated
+            return b""
+        if not in_any_case:
+            return content
+        if not content.isascii():
+            for letter in "\u0130\u212a":  # A dotted I and the sign for Kelvin become i and k.
+                if letter.lower()[0] in phrase:
+                    content = content.replace(letter.encode(), letter.lower().encode())
+        return content.lower()
 
     def _ranked(
         self, text: str, among: Collection[int] | None, *, complete: bool = False
@@ -577,11 +604,12 @@ class Engine:
                     if not owner or _is_in(symbol.parent, owner):
                         yield self._hit(file, line, line, symbol, 1.0, [pattern])
         for file in files:
-            numbers = _matching(self._text_lines(file), pattern)
-            for number, around in self._around(file, numbers):
-                if number not in definitions[file]:
+            last = 0
+            for number, _, around in self._around(file, _matches(self._text(file), pattern)):
+                if number not in definitions[file] and number != last:
                     innermost = around[-1] if around else None
                     yield self._hit(file, number, number, innermost, 1.0, [pattern])
+                last = number
 
     def uses(self) -> Iterator[Hit]:
         """Find where the code uses what the query names, if that is defined.
@@ -618,49 +646,27 @@ class Engine:
         path, language = self._files[file]
         if language in PROSE | DATA:
             return
-        pattern = _word(name.name)
-        lines = self._text_lines(file)
-        code = Code(lines, grammar_of(path, language))
+        text = self._text(file)
+        possible = (
+            (number, (match.start(), fits))
+            for number, match in _matches(text, _word(name.name))
+            if (fits := _fits(match, name, language)) is not False
+        )
+        code = None
         seen = set()
-        for number, around in self._around(file, _matching(lines, pattern)):
+        # Most files with a common name have other things that are called so. Nothing more has
+        # to be known about them.
+        for number, (start, fits), around in self._around(file, possible):
             symbol = around[-1] if around else None
             if symbol in seen or (
                 symbol and symbol.name == name.name and number == self._line_of(symbol)
             ):
                 continue
-            for match in pattern.finditer(lines[number - 1]):
-                if self._is_use(file, number, match, symbol) and code.is_at(number, match.start()):
-                    seen.add(symbol)
-                    yield number, around
-                    break
-
-    def _is_use(self, file: int, number: int, match: re.Match[str], symbol: _Symbol | None) -> bool:
-        """Whether a name in a line seems to be the wanted one, by what is around it."""
-        assert self.name
-        line = match.string
-        is_call = (
-            _CALL.match(line, match.end()) is not None
-            or self._files[file][1] in BARE_CALLS
-            or _DECORATOR.search(line[: match.start()]) is not None
-        )
-        if self.name.is_plain and not is_call:
-            return False
-        if not self.name.owners:
-            return True
-        lines = self._text_lines(file)
-        text = "\n".join([*lines[max(number - 3, 0) : number - 1], line[: match.start()]])
-        before = _BEFORE.search(text[-200:])
-        owners = self.name.owners
-        if before and before[1] not in _SELF:
-            return any(not _parts(owner).isdisjoint(_parts(before[1])) for owner in owners)
-        if before is None and self.name.is_free:
-            return True  # as it can be imported from its module
-        if symbol is None or not (before or is_call):
-            return False
-        around = symbol.parent if symbol.kind in KINDS["function"] else symbol.title
-        # A subclass is often called like its parent, as in ``ThreadPool`` for ``Pool``.
-        ends = {_singular(split(part)[-1]) for part in (around or "").split(".")}
-        return any(_singular(split(owner)[-1]) in ends for owner in owners)
+            code = code or Code(self._text_lines(file), grammar_of(path, language))
+            column = start - text.rfind("\n", 0, start) - 1
+            if (fits or (symbol and _is_part(symbol, name))) and code.is_at(number, column):
+                seen.add(symbol)
+                yield number, around
 
     def _files_with(self, name: str) -> list[int]:
         """The files with a name, those first that matter most, and tests last."""
@@ -679,15 +685,22 @@ class Engine:
 
         return sorted(files, key=place)
 
-    def _around(self, file: int, numbers: Iterable[int]) -> Iterator[tuple[int, list[_Symbol]]]:
-        """The definitions around each of some lines, which are in order, from outer to inner."""
+    def _around[T](
+        self, file: int, places: Iterable[tuple[int, T]]
+    ) -> Iterator[tuple[int, T, list[_Symbol]]]:
+        """Add to each place, a line with something in it, the definitions around the line.
+
+        The lines have to be in order, and the definitions are from outer to inner.
+        """
         around: list[_Symbol] = []
-        coming = deque(self._symbols(file))
-        for number in numbers:
+        coming = None
+        for number, found in places:
+            if coming is None:
+                coming = deque(self._symbols(file))
             while coming and coming[0].first <= number:
                 around.append(coming.popleft())
             around = [symbol for symbol in around if symbol.last >= number]
-            yield number, around
+            yield number, found, around
 
     def _line_of(self, symbol: _Symbol) -> int | None:
         """The line with the name of a definition, which annotations can be before."""
@@ -813,10 +826,15 @@ class Engine:
         return self._lines[file]
 
     def _text(self, file: int) -> str:
-        try:
-            return read_source(self._store.root, self._files[file][0]) or ""
-        except OSError:  # it has gone since the index was updated
-            return ""
+        if file not in self._texts:
+            if len(self._texts) > _MOST_TEXTS:
+                self._texts.clear()
+            try:
+                text = read_source(self._store.root, self._files[file][0])
+            except OSError:  # it has gone since the index was updated
+                text = None
+            self._texts[file] = text or ""
+        return self._texts[file]
 
 
 def _is_changed(path: str, changed: Collection[str]) -> bool:
@@ -833,20 +851,59 @@ def _is_in(parent: str | None, owner: str) -> bool:
     return f".{parent}".endswith(f".{owner}")
 
 
-def _parts(name: str) -> set[str]:
+@lru_cache(maxsize=1 << 12)
+def _parts(name: str) -> frozenset[str]:
     """The words by which something can be known to be an instance of a type, or many."""
     whole, *parts = split(name)
-    return {_singular(whole), *(_singular(part) for part in parts if len(part) > 2)}
+    return frozenset({_singular(whole), *(_singular(part) for part in parts if len(part) > 2)})
+
+
+def _fits(match: re.Match[str], name: Name, language: str) -> bool | None:
+    """Whether something seems to be what a name means, by what is before and after it.
+
+    None if that depends on what it is a part of.
+    """
+    text = match.string
+    start, end = match.span()
+    is_call = (
+        _CALL.match(text, end) is not None
+        or language in BARE_CALLS
+        or _DECORATOR.search(text, max(start - 1000, 0), start) is not None
+    )
+    if name.is_plain and not is_call:
+        return False
+    if not name.owners:
+        return True
+    # What it belongs to can be in the line before, or in the one before that.
+    before = _BEFORE.search("\n".join(text[max(start - 200, 0) : start].split("\n")[-3:]))
+    if before and before[1] not in _SELF:
+        return any(not _parts(owner).isdisjoint(_parts(before[1])) for owner in name.owners)
+    if before is None and name.is_free:
+        return True  # as it can be imported from its module
+    return None if before or is_call else False
+
+
+def _is_part(symbol: _Symbol, name: Name) -> bool:
+    """Whether a definition is in what a name belongs to, or in something like that."""
+    around = symbol.parent if symbol.kind in KINDS["function"] else symbol.title
+    # A subclass is often called like its parent, as in ``ThreadPool`` for ``Pool``.
+    ends = {_singular(split(part)[-1]) for part in (around or "").split(".")}
+    return any(_singular(split(owner)[-1]) in ends for owner in name.owners)
 
 
 def _word(name: str) -> re.Pattern[str]:
     """What finds a name, but not as a part of another one."""
-    return re.compile(rf"(?<!\w){re.escape(name)}(?!\w)")
+    name = re.escape(name)  # A pattern that begins with plain text is found much faster.
+    return re.compile(rf"{name}(?!\w)(?<!\w{name})")
 
 
-def _matching(lines: list[str], pattern: re.Pattern[str]) -> Iterator[int]:
-    """The numbers of the lines in which something is found."""
-    return (number for number, line in enumerate(lines, 1) if pattern.search(line))
+def _matches(text: str, pattern: re.Pattern[str]) -> Iterator[tuple[int, re.Match[str]]]:
+    """Where something is found, with the number of the line."""
+    number, counted = 1, 0
+    for match in pattern.finditer(text):
+        number += text.count("\n", counted, match.start())
+        counted = match.start()
+        yield number, match
 
 
 def _any_of(words: Iterable[str]) -> str:

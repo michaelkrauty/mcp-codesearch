@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import os.path
 import re
 
 _EXTENSIONS = {
@@ -121,10 +120,11 @@ BARE_CALLS = frozenset(
 
 def language_of(path: str) -> str | None:
     """The language of a file, by its name alone."""
-    name = os.path.basename(path).lower()
+    name = path[path.rfind("/") + 1 :].lower()
     if name in _FILENAMES:
         return _FILENAMES[name]
-    return EXTENSIONS.get(os.path.splitext(name)[1])
+    before, dot, extension = name.rpartition(".")
+    return EXTENSIONS.get(dot + extension) if before.strip(".") else None
 
 
 def grammar_of(path: str, language: str) -> str:

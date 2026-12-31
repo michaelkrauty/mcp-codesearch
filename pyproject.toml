@@ -1,6 +1,6 @@
 [project]
 name = "mcp-codesearch"
-version = "4.2.1"
+version = "4.3.0"
 description = "Find code by what it does: a command line tool and an MCP server without other services"
 readme = "README.md"
 license = "Apache-2.0"
@@ -30,7 +30,7 @@ dev = [
 ]
 
 [project.scripts]
-codesearch = "mcp_codesearch.cli:main"
+codesearch = "mcp_codesearch.cli:run"
 mcp-codesearch = "mcp_codesearch.__main__:main"
 
 [build-system]

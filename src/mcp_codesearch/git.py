@@ -2,15 +2,13 @@
 
 from __future__ import annotations
 
-import logging
 import os
 import re
 import subprocess
 from datetime import datetime
 
+from mcp_codesearch import log
 from mcp_codesearch.errors import CodesearchError
-
-logger = logging.getLogger(__name__)
 
 _RELATIVE_TIME = re.compile(r"\d+[. ](second|minute|hour|day|week|month|year)s?[. ]ago")
 
@@ -43,7 +41,7 @@ def _paths(root: str, *args: str) -> set[str]:
         try:
             paths.add(name.decode("utf-8").rstrip("/"))
         except UnicodeDecodeError:
-            logger.debug("Ignoring the changed file %r, whose name is not valid UTF-8", name)
+            log.info(f"Ignoring the changed file {name!r}, whose name is not valid UTF-8")
     return paths
 
 

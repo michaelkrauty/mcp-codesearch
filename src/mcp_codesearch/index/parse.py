@@ -6,18 +6,17 @@ syntax nodes are put together up to a length, and only longer ones are opened.
 
 from __future__ import annotations
 
-import logging
 import re
 from collections.abc import Collection, Container
+from contextlib import suppress
 from functools import cache, cached_property
 from itertools import pairwise
 from typing import NamedTuple
 
 from tree_sitter import Language, Node, Parser, Point, Query, QueryCursor, QueryError
 
+from mcp_codesearch import log
 from mcp_codesearch.index.languages import DEFINITIONS, PATTERNS, REQUIRE
-
-logger = logging.getLogger(__name__)
 
 # About twenty lines: enough to tell what the code does, and little to read.
 _LENGTH = 750
@@ -68,7 +67,7 @@ def _language(grammar: str) -> Language | None:
     try:
         return tree_sitter_language_pack.get_language(grammar)  # type: ignore[arg-type]
     except (LookupError, ValueError, OSError, RuntimeError) as e:
-        logger.info("No grammar for %s: %s", grammar, e)
+        log.info(f"No grammar for {grammar}: {e}")
         return None
 
 
@@ -197,11 +196,8 @@ def _query(grammar: str) -> Query | None:
         if language.id_for_node_kind(node, True)
     ]
     for pattern in PATTERNS.get(grammar, ()):
-        try:
+        with suppress(QueryError):  # The grammar can have changed.
             Query(language, pattern)
-        except QueryError as e:
-            logger.debug("Pattern %s: %s", pattern, e)
-        else:
             patterns.append(pattern)
     return Query(language, "\n".join(patterns)) if patterns else None
 

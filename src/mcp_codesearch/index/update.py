@@ -2,10 +2,7 @@
 
 from __future__ import annotations
 
-import hashlib
-import logging
 import os
-import pickle
 import re
 import subprocess
 import sys
@@ -17,11 +14,10 @@ from itertools import chain, islice
 from pathlib import PurePosixPath
 from typing import IO, NamedTuple, cast
 
+from mcp_codesearch import log
 from mcp_codesearch.index.files import Entry, list_files, read_source
 from mcp_codesearch.index.languages import grammar_of, language_of
 from mcp_codesearch.index.store import Chunk, Content, Definition, Store
-
-logger = logging.getLogger(__name__)
 
 # The source that one process reads in about a second. More of them are not worth it for less.
 _SHARE = 2_000_000
@@ -55,12 +51,10 @@ def pending(store: Store) -> tuple[list[Task], list[int]]:
     known = store.known()
     tasks = []
     for path, entry in list_files(store.root).items():
-        old = known.pop(path, None)
-        if old is None:
-            tasks.append(Task(path, entry))
-        elif old.entry != entry or not entry.ctime:
-            tasks.append(Task(path, entry, old.id, old.digest))
-    return tasks, [old.id for old in known.values()]
+        _, file, *old, digest = known.pop(path, (path, None, 0, 0, None))
+        if old != [*entry] or not entry.ctime:
+            tasks.append(Task(path, entry, file, digest))
+    return tasks, [row[1] for row in known.values()]
 
 
 def update(store: Store, *, wait: float) -> Update:
@@ -75,7 +69,7 @@ def update(store: Store, *, wait: float) -> Update:
     with store.locked(wait):
         tasks, gone = pending(store)  # Another process can have done some of it by now.
         if len(tasks) > _MANY:
-            logger.warning("Indexing %d files in %s", len(tasks), store.root)
+            log.warn(f"Indexing {len(tasks)} files in {store.root}")
         with store.writing():
             for file in gone:
                 store.remove(file)
@@ -114,6 +108,8 @@ def _reading(root: str, tasks: list[Task]) -> Iterator[_Contents]:
     if count == 1:
         yield ((task, read(root, task)) for task in tasks)
         return
+    import pickle  # noqa: PLC0415 - as in _serve, slow to load and seldom needed
+
     # The processes take turns, so files of a similar size should be next to each other.
     tasks.sort(key=lambda task: task.entry.size)
     # -P, as the current directory may hold modules that are not to be trusted. An interrupt
@@ -140,6 +136,8 @@ def _reading(root: str, tasks: list[Task]) -> Iterator[_Contents]:
 
 def _serve() -> None:
     """Answer each task that comes in on stdin with the content of the file on stdout."""
+    import pickle  # noqa: PLC0415
+
     os.nice(10)
     root, tasks = pickle.load(sys.stdin.buffer)
     for task in tasks:
@@ -152,15 +150,17 @@ def read(root: str, task: Task) -> Content | None:
     try:
         text = read_source(root, task.path)
     except OSError as e:
-        logger.info("Cannot read %s: %s", task.path, e)
+        log.info(f"Cannot read {task.path}: {e}")
         return Content(is_final=False)
     if text is None:
         return Content() if task.digest else None
+    # Slow to load, and not needed as long as nothing has changed.
+    import hashlib  # noqa: PLC0415
+
     source = text.encode()
     digest = hashlib.blake2b(source, digest_size=16).digest()
     if digest == task.digest:
         return None
-    # Slow to load, and not needed as long as nothing has changed.
     from mcp_codesearch.index.model import embed  # noqa: PLC0415
     from mcp_codesearch.index.parse import parse  # noqa: PLC0415
     from mcp_codesearch.index.words import keywords, words  # noqa: PLC0415

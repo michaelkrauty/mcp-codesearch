@@ -4,8 +4,8 @@ https://huggingface.co/minishlab/blink-code-16M-int8
 
   vectors.u8  The first 128 of the 256 values in each of the 62,500 rows of the table
               "embeddings" in model.safetensors, with 128 added to make them unsigned.
-  pieces.txt  The vocabulary in tokenizer.json, one word piece in a line, in the order of
-              the rows.
+  pieces.txt  The vocabulary in tokenizer.json, one word piece in a line with the number
+              of its row, in the order of their bytes.
 
 How files are cut into pieces (index/parse.py) and how hits are ranked (search/rank.py)
 follows semble: https://github.com/MinishLab/semble

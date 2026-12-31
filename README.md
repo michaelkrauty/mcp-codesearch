@@ -12,7 +12,7 @@ src/client.py:138-161  function Client._post
 ```
 
 - **Nothing to set up.** No server, no API key, no GPU. It reads your files and keeps an index in your cache directory.
-- **Fast.** On a codebase of 1,800 files and 38 MB, a search takes 0.13 seconds of CPU time, including the check for files that have changed. The first one builds the index, which takes 29 seconds of CPU time, shared by 8 processes.
+- **Fast.** On a codebase of 1,800 files and 38 MB, a search takes 0.07 seconds of CPU time, including the check for files that have changed. The first one builds the index, which takes 29 seconds of CPU time, shared by 8 processes.
 - **Good results.** It combines keywords, the meaning of words from a small embedding model that is part of the package, and what it knows about code: definitions, file names, tests. On the [benchmark of semble](https://github.com/MinishLab/semble/tree/main/benchmarks), with 1,249 questions about 63 repositories in 19 languages, it reaches an NDCG@10 of 0.864, about the same as semble itself with 0.856.
 
 ## Installation

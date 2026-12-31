@@ -7,7 +7,6 @@ damaged, or whose codebase is gone, is deleted.
 from __future__ import annotations
 
 import fcntl
-import logging
 import os
 import sqlite3
 import stat
@@ -18,12 +17,11 @@ from contextlib import closing, contextmanager, suppress
 from pathlib import Path
 from typing import IO, NamedTuple
 
+from mcp_codesearch import log
 from mcp_codesearch.errors import CodesearchError
 from mcp_codesearch.index.files import Entry, git_common_dir
 from mcp_codesearch.index.languages import language_of
 from mcp_codesearch.settings import cache_dir
-
-logger = logging.getLogger(__name__)
 
 # In the file name, so that releases with different formats leave each other's index alone.
 _SUFFIX = ".1.db"
@@ -93,14 +91,6 @@ class Content(NamedTuple):
     chunks: Sequence[Chunk] = ()
     definitions: Sequence[Definition] = ()
     is_final: bool = True  # or the file could not be read, and has to be tried again
-
-
-class Known(NamedTuple):
-    """A file in the index."""
-
-    id: int
-    entry: Entry
-    digest: bytes | None
 
 
 class Store:
@@ -186,7 +176,7 @@ class Store:
                 if time.monotonic() - started > wait:
                     raise Busy(self.root) from None
                 if not waited:
-                    logger.info("Waiting for another process that is updating the index")
+                    log.info("Waiting for another process that is updating the index")
                 waited = True
                 time.sleep(0.02)
         try:
@@ -256,10 +246,10 @@ class Store:
         row = self.db.execute("SELECT value FROM meta WHERE key = 'made'").fetchone()
         return row[0] if row else None
 
-    def known(self) -> dict[str, Known]:
-        """The files in the index by path."""
+    def known(self) -> dict[str, tuple[str, int, int, int, bytes | None]]:
+        """The files in the index by path: this, the number, the entry and the digest."""
         rows = self.db.execute("SELECT path, id, ctime, size, digest FROM files")
-        return {row[0]: Known(row[1], Entry(row[2], row[3]), row[4]) for row in rows}
+        return {row[0]: row for row in rows}
 
     def has(self, path: str) -> bool:
         """Whether a file, or anything in a directory, is in the index."""
@@ -384,7 +374,7 @@ def _open_to_read(path: Path) -> sqlite3.Connection | None:
             if _root_of(db):
                 return db
         except sqlite3.Error as e:
-            logger.info("Cannot read %s with %s: %s", path, options, e)
+            log.info(f"Cannot read {path} with {options}: {e}")
         if db:
             db.close()
     return None

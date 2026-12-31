@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import logging
 import os
 import stat
 import subprocess
@@ -11,13 +10,12 @@ from collections.abc import Iterator
 from pathlib import Path
 from typing import TYPE_CHECKING, NamedTuple
 
+from mcp_codesearch import log
 from mcp_codesearch.index.languages import language_of
 from mcp_codesearch.settings import max_file_bytes
 
 if TYPE_CHECKING:
     import pathspec
-
-logger = logging.getLogger(__name__)
 
 IGNORE_FILE = ".codesearchignore"
 
@@ -108,11 +106,11 @@ def _git(directory: str, *args: str) -> list[str] | None:
     try:
         done = subprocess.run(command, cwd=directory, capture_output=True, timeout=60, check=False)
     except (OSError, subprocess.TimeoutExpired) as e:
-        logger.info("Listing the files without git: %s", e)
+        log.info(f"Listing the files without git: {e}")
         return None
     if done.returncode:
         return None
-    return [os.fsdecode(name) for name in done.stdout.split(b"\0") if name]
+    return os.fsdecode(done.stdout).split("\0")[:-1]
 
 
 def _git_files(directory: str) -> list[str] | None:
@@ -192,7 +190,7 @@ def _walk(root: str) -> Iterator[str]:
             with os.scandir(f"{root}/{prefix}") as scan:
                 entries = sorted(scan, key=lambda entry: entry.name)
         except OSError as e:
-            logger.info("Cannot read %s: %s", prefix or root, e)
+            log.info(f"Cannot read {prefix or root}: {e}")
             continue
         if spec := _rules(f"{root}/{prefix}"):
             rules = [*rules, (prefix, spec)]
@@ -212,19 +210,24 @@ def _walk(root: str) -> Iterator[str]:
 # --------------------------------------------------------------------------- #
 
 
+def read_bytes(root: str, path: str) -> bytes:
+    """What is in a file, without a byte order mark. Raises OSError if it cannot be read."""
+    # A file that has become a symlink since it was listed could lead anywhere.
+    descriptor = os.open(f"{root}/{path}", os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+    with os.fdopen(descriptor, "rb") as file:
+        return file.read().removeprefix(b"\xef\xbb\xbf")
+
+
 def read_source(root: str, path: str) -> str | None:
     """The text of a file, or the code of a notebook; None if there is none to index.
 
     Raises OSError if it cannot be read.
     """
-    # A file that has become a symlink since it was listed could lead anywhere.
-    descriptor = os.open(f"{root}/{path}", os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
-    with os.fdopen(descriptor, "rb") as file:
-        data = file.read()
+    data = read_bytes(root, path)
     if b"\0" in data[:8000]:
         return None
     # Bytes that are not UTF-8 are rare enough in source code to lose only themselves.
-    text = data.decode("utf-8", errors="replace").removeprefix("\ufeff")
+    text = data.decode("utf-8", errors="replace")
     if path.endswith(".ipynb"):
         from mcp_codesearch.index.notebook import extract_notebook_source  # noqa: PLC0415
 

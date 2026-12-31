@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from itertools import chain, count
+
 import pytest
 
 from mcp_codesearch.index import model
@@ -27,7 +29,7 @@ def values(text: str) -> list[int]:
 
 def test_vectors_are_those_of_the_model():
     """Those of the pieces of a text added up, at a common length."""
-    known = model._pieces()
+    known = model._rows_by_piece()
     rows = [known[piece] for piece in ("read", "json")]
     total = [
         sum(model._table()[row * model.DIMENSIONS + i] - 128 for row in rows)
@@ -37,6 +39,17 @@ def test_vectors_are_those_of_the_model():
     assert values("Read JSON") == [round(value * 256 / length) for value in total]
     assert values("read_json") == values("Read, JSON!") == values("RÉAD json")
     assert values("") == values("+-*/") == []
+
+
+def test_pieces_are_found_with_and_without_a_dictionary(monkeypatch):
+    known = model._rows_by_piece()
+    assert sorted(known.values()) == [*range(len(known))]
+    pieces = [*known][::97] + [min(known), max(known)]
+    for piece in chain.from_iterable((piece, f"{piece}qx", piece[:-1]) for piece in pieces):
+        monkeypatch.setattr(model, "_lookups", count())
+        first = model._row(piece)
+        monkeypatch.setattr(model, "_lookups", count(model._MANY + 1))
+        assert model._row(piece) == first == known.get(piece)
 
 
 @pytest.mark.parametrize(

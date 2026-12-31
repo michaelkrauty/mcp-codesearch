@@ -14,6 +14,7 @@ import unicodedata
 from array import array
 from collections.abc import Iterable
 from functools import cache, lru_cache
+from itertools import count
 from math import sqrt, sumprod
 from pathlib import Path
 
@@ -22,12 +23,39 @@ _DATA = Path(__file__).parent.parent / "data"
 # All vectors have this length, so that their product tells how close they are.
 _LENGTH = 256
 _IDEOGRAPH = re.compile("([\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff])")
+# To search for so many pieces takes as long as to make a dictionary of them all.
+_MANY = 2000
+_lookups = count()
 
 
 @cache
-def _pieces() -> dict[str, int]:
-    lines = (_DATA / "pieces.txt").read_text(encoding="utf-8").split("\n")
-    return {piece: row for row, piece in enumerate(lines)}
+def _pieces() -> bytes:
+    """Lines with a piece and its row, in the order of their bytes."""
+    return (_DATA / "pieces.txt").read_bytes()
+
+
+@cache
+def _rows_by_piece() -> dict[str, int]:
+    parts = _pieces().decode().split()
+    return dict(zip(parts[::2], map(int, parts[1::2]), strict=True))
+
+
+def _row(piece: str) -> int | None:
+    """The row of a piece, or None. The few that a query needs are found without a dictionary."""
+    if next(_lookups) > _MANY:
+        return _rows_by_piece().get(piece)
+    lines = _pieces()
+    key = f"{piece} ".encode()
+    low, high = 0, len(lines)
+    while low < high:
+        line = lines.rfind(b"\n", low, (low + high) // 2) + 1 or low
+        if lines[line : line + len(key)] < key:
+            low = lines.index(b"\n", line) + 1
+        else:
+            high = line
+    if not lines.startswith(key, low):
+        return None
+    return int(lines[low + len(key) : lines.index(b"\n", low)])
 
 
 @cache
@@ -42,13 +70,12 @@ def _rows(word: str) -> list[int]:
 
     This is the tokenizer of BERT, which ignores case and accents.
     """
-    known = _pieces()
     rows = []
     start = 0
     while start < len(word):
         prefix = "##" if start else ""
         for end in range(len(word), start, -1):
-            row = known.get(prefix + word[start:end])
+            row = _row(prefix + word[start:end])
             if row is not None:
                 break
         else:
