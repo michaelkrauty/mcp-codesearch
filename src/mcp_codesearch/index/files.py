@@ -211,11 +211,11 @@ def _walk(root: str) -> Iterator[str]:
 
 
 def read_bytes(root: str, path: str) -> bytes:
-    """Everything in a file. Raises OSError if it cannot be read."""
+    """What is in a file, without a byte order mark. Raises OSError if it cannot be read."""
     # A file that has become a symlink since it was listed could lead anywhere.
     descriptor = os.open(f"{root}/{path}", os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
     with os.fdopen(descriptor, "rb") as file:
-        return file.read()
+        return file.read().removeprefix(b"\xef\xbb\xbf")
 
 
 def read_source(root: str, path: str) -> str | None:
@@ -227,7 +227,7 @@ def read_source(root: str, path: str) -> str | None:
     if b"\0" in data[:8000]:
         return None
     # Bytes that are not UTF-8 are rare enough in source code to lose only themselves.
-    text = data.decode("utf-8", errors="replace").removeprefix("\ufeff")
+    text = data.decode("utf-8", errors="replace")
     if path.endswith(".ipynb"):
         from mcp_codesearch.index.notebook import extract_notebook_source  # noqa: PLC0415
 

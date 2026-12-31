@@ -325,6 +325,19 @@ def test_whoever_reads_the_output_can_stop(run, code):
     assert done.stdout.count("\n") == 1 and done.stderr == ""
 
 
+def test_a_stream_can_be_closed(run, code):
+    command = f"{sys.executable} -m mcp_codesearch.cli"
+    for arguments in ("--version", "nothing-like-this --json", "status --json"):
+        shown = subprocess.run(
+            f"{command} {arguments}", shell=True, capture_output=True, check=True
+        )
+        for closed in ("2>&-", ">&-"):
+            done = subprocess.run(
+                f"{command} {arguments} {closed}", shell=True, capture_output=True, check=True
+            )
+            assert done.stdout == (shown.stdout if closed == "2>&-" else b"")
+
+
 def test_an_interrupt_ends_all_processes(code):
     for i in range(300):
         code.write(f"f{i}.py", "def f(value):\n" + "    value = compute(value)\n" * 2000)

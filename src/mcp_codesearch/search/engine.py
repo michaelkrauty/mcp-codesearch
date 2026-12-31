@@ -48,7 +48,9 @@ _BEFORE = re.compile(
     r"(?<!\w)(\w++)(?:\([^()]*\)|\[[^\[\]]*\]|(?:::)?<[^<>]*>)*(?:\.prototype)?"
     r"[?!&]*\s*(?:(?:\.|::|->)\s*|:)[#$]?\Z"
 )
-_CALL = re.compile(r"(?:!|\?\.)?\s*\(|(?:::)?<(?:[^<>()]|<[^<>()]*>)*>\s*\(")
+_CALL = re.compile(  # in the same line
+    r"(?:!|\?\.)?[^\S\n]*\(|(?:::)?<(?:[^<>()\n]|<[^<>()\n]*>)*>[^\S\n]*\("
+)
 _DECORATOR = re.compile(r"@[\w.]*\Z")
 _ANNOTATIONS = re.compile(r"\s*(?:@[\w.]+(?:\([^()]*\))?\s*|\[[^\[\]]*\]\s*)+")
 # What stands for the object or the type itself in a method.
@@ -495,7 +497,13 @@ class Engine:
             content = read_bytes(self._store.root, path)
         except OSError:  # it has gone since the index was updated
             return b""
-        return content.lower() if in_any_case else content
+        if not in_any_case:
+            return content
+        if not content.isascii():
+            for letter in "\u0130\u212a":  # A dotted I and the sign for Kelvin become i and k.
+                if letter.lower()[0] in phrase:
+                    content = content.replace(letter.encode(), letter.lower().encode())
+        return content.lower()
 
     def _ranked(
         self, text: str, among: Collection[int] | None, *, complete: bool = False
@@ -596,11 +604,12 @@ class Engine:
                     if not owner or _is_in(symbol.parent, owner):
                         yield self._hit(file, line, line, symbol, 1.0, [pattern])
         for file in files:
-            matches = _matches(self._text(file), pattern)
-            for number, around in self._around(file, dict(matches)):
-                if number not in definitions[file]:
+            last = 0
+            for number, _, around in self._around(file, _matches(self._text(file), pattern)):
+                if number not in definitions[file] and number != last:
                     innermost = around[-1] if around else None
                     yield self._hit(file, number, number, innermost, 1.0, [pattern])
+                last = number
 
     def uses(self) -> Iterator[Hit]:
         """Find where the code uses what the query names, if that is defined.
@@ -638,22 +647,22 @@ class Engine:
         if language in PROSE | DATA:
             return
         text = self._text(file)
-        possible = [
-            (number, match.start(), fits)
+        possible = (
+            (number, (match.start(), fits))
             for number, match in _matches(text, _word(name.name))
             if (fits := _fits(match, name, language)) is not False
-        ]
-        if not possible:  # Most files with a common name have other things that are called so.
-            return
-        code = Code(self._text_lines(file), grammar_of(path, language))
+        )
+        code = None
         seen = set()
-        places = self._around(file, [number for number, *_ in possible])
-        for (number, start, fits), (_, around) in zip(possible, places, strict=True):
+        # Most files with a common name have other things that are called so. Nothing more has
+        # to be known about them.
+        for number, (start, fits), around in self._around(file, possible):
             symbol = around[-1] if around else None
             if symbol in seen or (
                 symbol and symbol.name == name.name and number == self._line_of(symbol)
             ):
                 continue
+            code = code or Code(self._text_lines(file), grammar_of(path, language))
             column = start - text.rfind("\n", 0, start) - 1
             if (fits or (symbol and _is_part(symbol, name))) and code.is_at(number, column):
                 seen.add(symbol)
@@ -676,15 +685,22 @@ class Engine:
 
         return sorted(files, key=place)
 
-    def _around(self, file: int, numbers: Iterable[int]) -> Iterator[tuple[int, list[_Symbol]]]:
-        """The definitions around each of some lines, which are in order, from outer to inner."""
+    def _around[T](
+        self, file: int, places: Iterable[tuple[int, T]]
+    ) -> Iterator[tuple[int, T, list[_Symbol]]]:
+        """Add to each place, a line with something in it, the definitions around the line.
+
+        The lines have to be in order, and the definitions are from outer to inner.
+        """
         around: list[_Symbol] = []
-        coming = deque(self._symbols(file))
-        for number in numbers:
+        coming = None
+        for number, found in places:
+            if coming is None:
+                coming = deque(self._symbols(file))
             while coming and coming[0].first <= number:
                 around.append(coming.popleft())
             around = [symbol for symbol in around if symbol.last >= number]
-            yield number, around
+            yield number, found, around
 
     def _line_of(self, symbol: _Symbol) -> int | None:
         """The line with the name of a definition, which annotations can be before."""
@@ -849,19 +865,17 @@ def _fits(match: re.Match[str], name: Name, language: str) -> bool | None:
     """
     text = match.string
     start, end = match.span()
-    since = max(start - 200, 0)
-    line = max(text.rfind("\n", since, start) + 1, since)
-    line_end = text.find("\n", end)
     is_call = (
-        _CALL.match(text, end, line_end if line_end >= 0 else len(text)) is not None
+        _CALL.match(text, end) is not None
         or language in BARE_CALLS
-        or _DECORATOR.search(text, line, start) is not None
+        or _DECORATOR.search(text, max(start - 1000, 0), start) is not None
     )
     if name.is_plain and not is_call:
         return False
     if not name.owners:
         return True
-    before = _BEFORE.search(text, since, start)
+    # What it belongs to can be in the line before, or in the one before that.
+    before = _BEFORE.search("\n".join(text[max(start - 200, 0) : start].split("\n")[-3:]))
     if before and before[1] not in _SELF:
         return any(not _parts(owner).isdisjoint(_parts(before[1])) for owner in name.owners)
     if before is None and name.is_free:

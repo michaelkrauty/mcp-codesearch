@@ -230,6 +230,7 @@ def test_phrases(project):
 def test_phrases_with_other_letters(code):
     code.write("a.py", "print('Café')  # GRÜN\n")
     code.write("b.py", b"print('gr\xfcn')\nprint('gr\xc3\xbcn')\n")
+    code.write("d.py", "x = '300 \u212a, H\u0130'\n")
     cell = {"cell_type": "code", "source": ["print('grün',\n", '      "blau")']}
     code.write("c.ipynb", json.dumps({"cells": [cell], "nbformat": 4}))
     for query, found in {
@@ -237,6 +238,7 @@ def test_phrases_with_other_letters(code):
         '"Café"': ["a.py"],
         '"GRÜN"': ["a.py"],
         '"grün"': ["a.py", "b.py", "c.ipynb"],
+        '"300 k, hi"': ["d.py"],
         '"print(\'grün\',\n      \\"blau\\")"': ["c.ipynb"],
     }.items():
         assert sorted(hit.path for hit in ops.search(query).hits) == found
@@ -595,6 +597,8 @@ def test_only_the_first_uses_are_shown(code):
         ("pool:reset()", True),
         ("WorkerPool.prototype.reset.call(this)", True),
         ("(await pool\n        .reset())", True),
+        ("pools(\n            1,\n        ).reset()", True),
+        ("connect(\n            1,\n        ).reset()", False),
         ("connection.reset()", False),
         ("self.reset()", False),
         ("reset()", False),
@@ -603,11 +607,12 @@ def test_only_the_first_uses_are_shown(code):
 )
 def test_uses_of_a_method(project, line, is_use):
     project.write("src/app.py", f"class App:\n    def run(self):\n        {line}\n")
+    number = 3 + line[: line.index("reset")].count("\n")
     for query in ("WorkerPool.reset", "fn:reset class:WorkerPool", "fn:WorkerPool.reset"):
         definitions, uses = places(query)
         assert definitions == ["src/pool.py:4"]
         assert [use for use in uses if use.startswith("src/app.py")] == (
-            [f"src/app.py:{4 if '.reset())' in line else 3} App.run"] if is_use else []
+            [f"src/app.py:{number} App.run"] if is_use else []
         )
 
 
